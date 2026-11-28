@@ -19,7 +19,11 @@ param(
 
     [string]$SourceDir = "C:\Users\antoi\Pictures\Projet Jeu\Lora",
     [string]$OutputBaseDir = "C:\Users\antoi\Pictures\Projet Jeu\Lora_Outputs",
+    [string]$VmName = "amazonia-vm",
+    [string]$Zone = "europe-west9-b",
+    [string]$Project = "amazonia-sim",
     [string]$VmHost = "antoine_acquaviva@34.155.70.161",
+    [string]$SshKey = "$env:USERPROFILE\.ssh\google_compute_engine",
     [string]$RemoteRepo = "~/dev/lora-factory",
     [string]$GcsBucket = "amazonia-sim-runs",
     [string]$JobId = "",
@@ -31,6 +35,51 @@ $ErrorActionPreference = "Stop"
 function Assert-Tool($Name) {
     if (-not (Get-Command $Name -ErrorAction SilentlyContinue)) {
         throw "Outil '$Name' introuvable dans le PATH Windows."
+    }
+}
+
+function Invoke-VmSsh([string]$RemoteCmd) {
+    if (Get-Command "gcloud" -ErrorAction SilentlyContinue) {
+        & gcloud compute ssh $VmName --zone=$Zone --project=$Project --command="$RemoteCmd"
+    }
+    elseif (Test-Path -LiteralPath $SshKey) {
+        & ssh -i "$SshKey" $VmHost "$RemoteCmd"
+    }
+    else {
+        & ssh $VmHost "$RemoteCmd"
+    }
+}
+
+function Invoke-VmScpUpload([string[]]$LocalPaths, [string]$RemoteTarget) {
+    if (Get-Command "gcloud" -ErrorAction SilentlyContinue) {
+        & gcloud compute scp --zone=$Zone --project=$Project @LocalPaths "${VmName}:${RemoteTarget}"
+    }
+    elseif (Test-Path -LiteralPath $SshKey) {
+        & scp -i "$SshKey" @LocalPaths "${VmHost}:${RemoteTarget}"
+    }
+    else {
+        & scp @LocalPaths "${VmHost}:${RemoteTarget}"
+    }
+}
+
+function Invoke-VmScpDownload([string]$RemoteSource, [string]$LocalTarget, [switch]$Recurse) {
+    if (Get-Command "gcloud" -ErrorAction SilentlyContinue) {
+        $argsList = @("compute", "scp", "--zone=$Zone", "--project=$Project")
+        if ($Recurse) { $argsList += "--recurse" }
+        $argsList += @("${VmName}:${RemoteSource}", "$LocalTarget")
+        & gcloud @argsList
+    }
+    elseif (Test-Path -LiteralPath $SshKey) {
+        $argsList = @("-i", "$SshKey")
+        if ($Recurse) { $argsList += "-r" }
+        $argsList += @("${VmHost}:${RemoteSource}", "$LocalTarget")
+        & scp @argsList
+    }
+    else {
+        $argsList = @()
+        if ($Recurse) { $argsList += "-r" }
+        $argsList += @("${VmHost}:${RemoteSource}", "$LocalTarget")
+        & scp @argsList
     }
 }
 
@@ -47,12 +96,10 @@ if ($Action -eq "push") {
         Write-Host "OK ! Dans specs/$Filter.yaml, mets : raw_images_dir: `"$gcsDest`"" -ForegroundColor Green
     }
     else {
-        Assert-Tool "ssh"
-        Assert-Tool "scp"
         $remoteDir = "$RemoteRepo/data/raw/$Filter"
         Write-Host "Creation du dossier distant $remoteDir ..." -ForegroundColor Cyan
-        & ssh $VmHost "mkdir -p $remoteDir"
-        Write-Host "Envoi des images de '$SourceDir' vers ${VmHost}:$remoteDir ..." -ForegroundColor Cyan
+        Invoke-VmSsh "mkdir -p $remoteDir"
+        Write-Host "Envoi des images de '$SourceDir' vers ${VmName}:$remoteDir ..." -ForegroundColor Cyan
         $files = Get-ChildItem -LiteralPath $SourceDir -File | Where-Object {
             $_.Extension.ToLower() -in @(".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff")
         }
@@ -60,17 +107,16 @@ if ($Action -eq "push") {
             throw "Aucune image (.png/.jpg/.webp/...) trouvee dans '$SourceDir'."
         }
         $paths = $files | ForEach-Object { $_.FullName }
-        & scp @paths "${VmHost}:${remoteDir}/"
+        Invoke-VmScpUpload $paths "${remoteDir}/"
         Write-Host "OK ! $($files.Count) image(s) envoyee(s) dans data/raw/$Filter/" -ForegroundColor Green
     }
 }
 elseif ($Action -eq "audit") {
-    Assert-Tool "scp"
     $localOut = Join-Path $OutputBaseDir $Filter
     New-Item -ItemType Directory -Force -Path $localOut | Out-Null
     $localHtml = Join-Path $localOut "audit_report.html"
     Write-Host "Telechargement de audit_report.html ..." -ForegroundColor Cyan
-    & scp "${VmHost}:${RemoteRepo}/runs/$Filter/audit_report.html" "$localHtml"
+    Invoke-VmScpDownload "$RemoteRepo/runs/$Filter/audit_report.html" "$localHtml"
     Write-Host "Ouverture dans le navigateur : $localHtml" -ForegroundColor Green
     Start-Process $localHtml
 }
@@ -97,12 +143,10 @@ elseif ($Action -eq "pull") {
         & gcloud storage rsync --recursive --exclude ".*optimizer\.pt$" "$gcsOut" "$localOut"
     }
     else {
-        Assert-Tool "ssh"
-        Assert-Tool "scp"
         Write-Host "Rapatriement sur la VM via lora-factory pull puis copie Windows ..." -ForegroundColor Cyan
         $jobArg = if ($JobId) { "--job-id $JobId" } else { "" }
-        & ssh $VmHost "export PATH=`$HOME/.local/bin:`$PATH && cd $RemoteRepo && uv run lora-factory pull specs/$Filter.yaml $jobArg"
-        & scp -r "${VmHost}:${RemoteRepo}/runs/$Filter/outputs/*" "$localOut\"
+        Invoke-VmSsh "export PATH=`$HOME/.local/bin:`$PATH && cd $RemoteRepo && uv run lora-factory pull specs/$Filter.yaml $jobArg"
+        Invoke-VmScpDownload "$RemoteRepo/runs/$Filter/outputs/*" "$localOut\" -Recurse
     }
 
     Write-Host "OK ! Filtres et images temoins disponibles dans : $localOut" -ForegroundColor Green
