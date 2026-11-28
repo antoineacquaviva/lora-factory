@@ -5,11 +5,33 @@ from __future__ import annotations
 import io
 import os
 import subprocess
+import time
+from collections.abc import Callable
 
 import google.auth
 from google import genai
 from google.genai import types
 from PIL import Image, ImageOps
+
+
+def call_with_retry[T](
+    fn: Callable[[], T],
+    *,
+    max_attempts: int = 4,
+    base_delay_seconds: float = 1.5,
+) -> T:
+    """Retry transient Vertex AI errors with exponential backoff."""
+    last_exc: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt >= max_attempts:
+                break
+            time.sleep(base_delay_seconds * (2 ** (attempt - 1)))
+    assert last_exc is not None
+    raise last_exc
 
 
 def resolve_gcp_project(explicit_project: str | None = None) -> str:

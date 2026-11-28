@@ -7,6 +7,7 @@ import math
 import re
 import subprocess
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from google.genai import types
@@ -28,7 +29,7 @@ from lora_factory.schemas import (
     FilterSpec,
     SourceImageRecord,
 )
-from lora_factory.vertex import build_vertex_client, image_to_vertex_part
+from lora_factory.vertex import build_vertex_client, call_with_retry, image_to_vertex_part
 
 SUPPORTED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 
@@ -132,10 +133,12 @@ def make_vertex_detector(spec: FilterSpec, project_id: str | None = None) -> Det
 
     def _detect(image: Image.Image, current_spec: FilterSpec) -> list[CandidateBox]:
         part = image_to_vertex_part(image)
-        response = client.models.generate_content(
-            model=current_spec.extraction.model,
-            contents=[part, prompt],
-            config=config,
+        response = call_with_retry(
+            lambda: client.models.generate_content(
+                model=current_spec.extraction.model,
+                contents=[part, prompt],
+                config=config,
+            )
         )
         return _parse_response_candidates(response)
 
@@ -234,6 +237,7 @@ def run_extraction(
     base_dir: Path | None = None,
     project_id: str | None = None,
     detector: DetectorFn | None = None,
+    max_workers: int = 8,
 ) -> DatasetManifest:
     """Execute Stage 1 (`extract`): Vertex AI box_2d detection + local Pillow bucketing."""
     root = base_dir if base_dir is not None else Path.cwd()
@@ -254,6 +258,26 @@ def run_extraction(
     active_detector = detector if detector is not None else make_vertex_detector(spec, project_id)
     blacklist_set = set(spec.audit.blacklist)
     ext_cfg = spec.extraction
+
+    # Pre-fetch Vertex AI detections concurrently while keeping deterministic image order
+    detections_by_path: dict[Path, list[CandidateBox]] = {}
+    if ext_cfg.max_crops_per_image > 0:
+
+        def _detect_path(path: Path) -> tuple[Path, list[CandidateBox]]:
+            with Image.open(path) as opened:
+                im = ImageOps.exif_transpose(opened)
+                im.load()
+            return path, active_detector(im, spec)
+
+        worker_count = max(1, min(max_workers, len(image_paths)))
+        if worker_count == 1 or detector is not None:
+            for p in image_paths:
+                _, dets = _detect_path(p)
+                detections_by_path[p] = dets
+        else:
+            with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                for p, dets in pool.map(_detect_path, image_paths):
+                    detections_by_path[p] = dets
 
     source_records: list[SourceImageRecord] = []
     crop_records: list[CropRecord] = []
@@ -343,7 +367,7 @@ def run_extraction(
         if ext_cfg.max_crops_per_image == 0:
             continue
 
-        detections = active_detector(image, spec)
+        detections = detections_by_path.get(img_path, [])
         deduped, dropped_iou = deduplicate_candidates_iou(
             detections,
             ext_cfg.iou_dedup_threshold,

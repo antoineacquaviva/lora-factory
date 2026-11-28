@@ -6,6 +6,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from google.genai import types
@@ -23,7 +24,7 @@ from lora_factory.schemas import (
     FilterSpec,
     TokenStat,
 )
-from lora_factory.vertex import build_vertex_client, image_to_vertex_part
+from lora_factory.vertex import build_vertex_client, call_with_retry, image_to_vertex_part
 
 FULL_SCALE_TAGS = ("full shot",)
 DETAIL_SCALE_TAGS = ("detail crop", "close-up")
@@ -116,10 +117,12 @@ def make_vertex_captioner(spec: FilterSpec, project_id: str | None = None) -> Ca
     def _caption(image: Image.Image, crop: CropRecord, current_spec: FilterSpec) -> list[str]:
         part = image_to_vertex_part(image, max_edge=1024)
         prompt = build_caption_prompt(current_spec, crop)
-        response = client.models.generate_content(
-            model=current_spec.captioning.model,
-            contents=[part, prompt],
-            config=config,
+        response = call_with_retry(
+            lambda: client.models.generate_content(
+                model=current_spec.captioning.model,
+                contents=[part, prompt],
+                config=config,
+            )
         )
         return _parse_caption_response(response)
 
@@ -261,6 +264,7 @@ def run_captioning(
     project_id: str | None = None,
     captioner: CaptionerFn | None = None,
     export: bool = True,
+    max_workers: int = 8,
 ) -> tuple[DatasetManifest, ExportReport | None]:
     """Execute Stage 2 (`caption`): differential Vertex AI tagging, anti-leak audit, and export."""
     root = base_dir if base_dir is not None else Path.cwd()
@@ -280,19 +284,35 @@ def run_captioning(
         captioner if captioner is not None else make_vertex_captioner(spec, project_id)
     )
 
-    raw_by_crop: dict[str, list[str]] = {}
-    scales_by_crop: dict[str, CropScale] = {}
-    forbidden_purged: dict[str, list[str]] = {}
-
     for crop in active_crops:
         if not crop.crop_path or not Path(crop.crop_path).is_file():
             msg = f"Missing crop file on disk for {crop.crop_id}: {crop.crop_path}"
             raise FileNotFoundError(msg)
 
+    def _caption_one(crop: CropRecord) -> tuple[str, list[str]]:
+        assert crop.crop_path is not None
         with Image.open(crop.crop_path) as opened:
             opened.load()
             model_tags = active_captioner(opened, crop, spec)
+        return crop.crop_id, model_tags
 
+    raw_model_tags: dict[str, list[str]] = {}
+    worker_count = max(1, min(max_workers, len(active_crops)))
+    if worker_count == 1 or captioner is not None:
+        for crop in active_crops:
+            cid, tags = _caption_one(crop)
+            raw_model_tags[cid] = tags
+    else:
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            for cid, tags in pool.map(_caption_one, active_crops):
+                raw_model_tags[cid] = tags
+
+    raw_by_crop: dict[str, list[str]] = {}
+    scales_by_crop: dict[str, CropScale] = {}
+    forbidden_purged: dict[str, list[str]] = {}
+
+    for crop in active_crops:
+        model_tags = raw_model_tags[crop.crop_id]
         normalized = normalize_tags(
             model_tags,
             trigger_word=spec.trigger_word,
