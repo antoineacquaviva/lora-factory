@@ -1,0 +1,113 @@
+schema_version: "2.0"
+name: "amazonia_tribal_graphic"
+mode: "style_filter"
+trigger_word: "amazonia_graphic_v1"
+description: "Filtre de style 2D pur art tribal amazonien et art naif bresilien (Chico da Silva, peintures et dessins amazoniens colores, motifs geometriques et pointilles, sans photos 3D ni texte de manuel)"
+
+raw_images_dir: "gs://amazonia-sim-runs/lora-factory/Lora_graphic_2d"
+work_dir: "runs"
+
+extraction:
+  model: "gemini-3.5-flash"
+  vertex_location: "global"
+  min_resolution: 512
+  iou_dedup_threshold: 0.65
+  max_crops_per_image: 4
+  keep_full_image: true
+  full_image_ratio: 0.25
+  bucket_ratios:
+    - "1:1"
+    - "4:3"
+    - "3:4"
+    - "3:2"
+    - "2:3"
+    - "16:9"
+    - "9:16"
+  neutral_background: false
+  neutral_background_color: "#FFFFFF"
+  focus_prompt: >-
+    Detect rich interior 2D artwork zones: painted animals (jaguars, birds, fish, frogs,
+    serpents, mythical creatures), lush tropical foliage, naive-art figures, and vivid
+    geometric or dotted decorative bands. Always crop strictly INSIDE the painted canvas
+    and exclude any outer paper margins, book edges, or large text banners.
+
+captioning:
+  model: "gemini-3.5-flash"
+  vertex_location: "global"
+  leak_frequency_threshold: 0.35
+  auto_purge_leaks: true
+  forbidden_terms:
+    - "tribal"
+    - "indigenous"
+    - "amazonian"
+    - "native"
+    - "naive"
+    - "naive art"
+    - "folk art"
+    - "primitive"
+    - "ethnic"
+    - "aboriginal"
+    - "shamanic"
+    - "acrylic"
+    - "gouache"
+    - "painting"
+    - "illustration"
+    - "drawing"
+    - "colored pencil"
+    - "marker"
+    - "hand-painted"
+    - "hand-drawn"
+    - "canvas"
+    - "watercolor"
+    - "ink"
+    - "brushstrokes"
+    - "textured"
+    - "stylized"
+    - "decorative"
+    - "ornamental"
+    - "traditional art"
+    - "geometric pattern"
+    - "geometric motif"
+    - "dotted"
+    - "polka dots"
+    - "bold outlines"
+    - "black outlines"
+    - "flat colors"
+    - "earth tones"
+    - "ochre"
+    - "terracotta"
+    - "vibrant colors"
+  required_scale_tags: true
+  max_tokens_per_caption: 35
+
+audit:
+  output_filename: "audit_report.html"
+  thumbnail_max_px: 512
+  blacklist: []
+
+training:
+  targets:
+    - "sdxl"
+  engine: "ai-toolkit"
+  provisioning_model: "SPOT"
+  machine_type: "g2-standard-8"
+  accelerator_type: "nvidia-l4"
+  accelerator_count: 1
+  max_run_duration_seconds: 10800
+  gcp_region: "europe-west4"
+  gcs_bucket: "amazonia-sim-runs"
+  gcs_prefix: "lora-factory"
+  artifact_registry_repo: "lora-factory"
+  steps: 1800
+  learning_rate: 0.0001
+  lora_rank: 32
+  lora_alpha: 32
+  sdxl_dtype: "bf16"
+  flux_dtype: "fp8"
+  sample_every: 300
+  sample_prompts:
+    - "amazonia_graphic_v1, a jaguar resting on a wooden branch surrounded by tropical leaves, full shot"
+    - "amazonia_graphic_v1, a spider monkey climbing in a green jungle canopy, full shot"
+    - "amazonia_graphic_v1, two colorful tropical birds facing each other near flowers, full shot"
+    - "amazonia_graphic_v1, close-up of a tropical fish swimming among plants and waves, detail crop, close-up"
+  seed: 42
