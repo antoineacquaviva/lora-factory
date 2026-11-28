@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LoRA Factory — Studio Filtres</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div>
+        <h1>LoRA Factory <span class="tag">Studio Filtres</span></h1>
+        <p class="subtitle">
+          Charge tes images, applique les filtres entraînés (Niveaux 1 &amp; 2) sur GPU L4 Spot et télécharge les résultats.
+        </p>
+      </div>
+      <div class="conn-status-wrap">
+        <span id="conn-badge" class="badge badge-muted">Non connecté</span>
+        <button id="toggle-conn-btn" type="button" class="btn btn-ghost btn-sm">Connexion</button>
+      </div>
+    </header>
+
+    <div id="global-alert" class="alert hidden" role="alert"></div>
+
+    <!-- Connexion Cloud Run -->
+    <section id="conn-panel" class="card">
+      <div class="card-head">
+        <h2>Connexion au moteur GCP (Cloud Run &rarr; Cloud Batch L4 Spot)</h2>
+        <span class="hint">Mémorisé uniquement dans ton navigateur (localStorage)</span>
+      </div>
+      <form id="conn-form" class="form-grid-2">
+        <label class="field">
+          <span>URL de l'API Cloud Run</span>
+          <input
+            id="api-url-input"
+            type="url"
+            placeholder="https://lora-factory-api-xxxx.europe-west4.run.app"
+            required
+          />
+        </label>
+        <label class="field">
+          <span>Mot de passe / Jeton d'accès</span>
+          <input
+            id="api-token-input"
+            type="password"
+            placeholder="Colle ton jeton personnel"
+            autocomplete="current-password"
+            required
+          />
+        </label>
+        <div class="form-actions full-span">
+          <button id="connect-btn" type="submit" class="btn btn-primary">Se connecter &amp; charger les filtres</button>
+          <button id="disconnect-btn" type="button" class="btn btn-ghost hidden">Déconnecter</button>
+        </div>
+      </form>
+    </section>
+
+    <main id="studio-main" class="studio-stack hidden">
+      <!-- Etape 1 : Images -->
+      <section class="card">
+        <div class="card-head">
+          <h2>1. Charger tes images</h2>
+          <div class="row-gap">
+            <span id="file-counter" class="hint">0 / 12 images</span>
+            <button id="clear-files-btn" type="button" class="btn btn-ghost btn-sm hidden">Tout vider</button>
+          </div>
+        </div>
+
+        <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Zone de dépôt d'images">
+          <input id="file-input" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden />
+          <div class="dropzone-icon">+</div>
+          <div class="dropzone-title">Glisse-dépose tes images ici ou clique pour parcourir</div>
+          <div class="dropzone-sub">PNG, JPG ou WEBP &bull; max 15 Mo par image &bull; jusqu'à 12 images par lot</div>
+        </div>
+
+        <div id="preview-grid" class="preview-grid hidden"></div>
+      </section>
+
+      <!-- Etape 2 : Filtre & Reglages -->
+      <section class="card">
+        <div class="card-head">
+          <h2>2. Choisir le filtre (Niveaux 1 &amp; 2) et les réglages</h2>
+          <span class="hint">Préréglages ajustés automatiquement selon le filtre et le mode</span>
+        </div>
+
+        <div class="block">
+          <div class="block-label">Filtre LoRA</div>
+          <div id="filter-cards" class="filter-cards"></div>
+        </div>
+
+        <div class="block">
+          <div class="block-label">Mode d'application</div>
+          <div class="mode-switch" role="radiogroup" aria-label="Mode de stylisation">
+            <button type="button" class="mode-btn active" data-mode="controlnet_canny">
+              <strong>ControlNet Canny</strong>
+              <span>Peinture complète depuis les contours (recommandé, anti-photo)</span>
+            </button>
+            <button type="button" class="mode-btn" data-mode="img2img">
+              <strong>Img2Img</strong>
+              <span>Retouche douce conservant couleurs et lumière d'origine</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="settings-grid">
+          <div class="field">
+            <div class="label-row">
+              <label for="lora-scale-input">Poids du filtre LoRA (<code>lora_scale</code>)</label>
+              <strong id="lora-scale-val" class="val-pill">1.15</strong>
+            </div>
+            <input id="lora-scale-input" type="range" min="0.2" max="2.0" step="0.05" value="1.15" />
+            <span class="field-help">Plus élevé = style graphique plus marqué (conseillé : 1.10 à 1.40 en ControlNet, 0.85 en Img2Img).</span>
+          </div>
+
+          <div class="field">
+            <div class="label-row">
+              <label for="strengths-input" id="strengths-label">Niveaux de fidélité aux contours (1 à 4 valeurs)</label>
+              <div class="row-gap">
+                <button id="preset-single-btn" type="button" class="btn btn-ghost btn-xs">1 niveau</button>
+                <button id="preset-triple-btn" type="button" class="btn btn-ghost btn-xs">3 niveaux</button>
+              </div>
+            </div>
+            <input id="strengths-input" type="text" value="0.35, 0.45, 0.60" placeholder="ex: 0.35, 0.45, 0.60" />
+            <span id="strengths-help" class="field-help">
+              ControlNet : 0.30 = très libre et pictural, 0.60 = contours très fidèles à la photo.
+            </span>
+          </div>
+        </div>
+
+        <div class="block prompt-block">
+          <label class="checkbox-row">
+            <input id="auto-prompt-input" type="checkbox" checked />
+            <span><strong>Description automatique par Gemini Vision (Vertex AI)</strong> — décrit le sujet de chaque image automatiquement</span>
+          </label>
+          <label class="field">
+            <span>Prompt manuel (optionnel — si rempli, remplace la description auto pour tout le lot)</span>
+            <input
+              id="prompt-override-input"
+              type="text"
+              placeholder="Ex: a jaguar resting on a mossy branch in the rainforest"
+            />
+          </label>
+        </div>
+
+        <details class="advanced-box">
+          <summary>Réglages avancés (checkpoint, étapes, CFG, seuils Canny, prompt négatif, graine)</summary>
+          <div class="advanced-grid">
+            <label class="field">
+              <span>Checkpoint (.safetensors)</span>
+              <select id="checkpoint-select"></select>
+            </label>
+
+            <label class="field">
+              <span>Étapes de débruitage (<code>steps</code>)</span>
+              <input id="steps-input" type="number" min="10" max="60" step="1" value="30" />
+            </label>
+
+            <label class="field">
+              <span>Guidance CFG (<code>guidance_scale</code>)</span>
+              <input id="guidance-input" type="number" min="1.0" max="20.0" step="0.5" value="7.0" />
+            </label>
+
+            <label class="field controlnet-only">
+              <span>Fin guidage ControlNet (<code>control_guidance_end</code>)</span>
+              <input id="cn-end-input" type="number" min="0.1" max="1.0" step="0.05" value="0.85" />
+            </label>
+
+            <label class="field controlnet-only">
+              <span>Seuil Canny bas (<code>canny_low</code>)</span>
+              <input id="canny-low-input" type="number" min="10" max="240" step="5" value="80" />
+            </label>
+
+            <label class="field controlnet-only">
+              <span>Seuil Canny haut (<code>canny_high</code>)</span>
+              <input id="canny-high-input" type="number" min="20" max="255" step="5" value="180" />
+            </label>
+
+            <label class="field">
+              <span>Graine (<code>seed</code>)</span>
+              <div class="row-gap">
+                <input id="seed-input" type="number" min="0" max="2147483647" step="1" value="42" />
+                <button id="random-seed-btn" type="button" class="btn btn-ghost btn-sm" title="Graine aléatoire">Aléatoire</button>
+              </div>
+            </label>
+
+            <label class="field full-span">
+              <span>Prompt négatif (<code>negative_prompt</code>)</span>
+              <textarea id="neg-prompt-input" rows="2"></textarea>
+            </label>
+          </div>
+        </details>
+
+        <div class="launch-bar">
+          <div class="launch-info">
+            <strong id="launch-summary">Sélectionne au moins une image pour lancer le traitement.</strong>
+            <span class="hint">Exécution éphémère Cloud Batch L4 Spot (~2-3 min de démarrage GPU puis ~10 s / image, ~0,02 € / lot).</span>
+          </div>
+          <button id="run-btn" type="button" class="btn btn-primary btn-lg" disabled>
+            Appliquer le filtre
+          </button>
+        </div>
+
+        <div id="progress-box" class="progress-box hidden">
+          <div class="progress-head">
+            <strong id="progress-label">Préparation...</strong>
+            <span id="progress-pct" class="hint"></span>
+          </div>
+          <div class="progress-track">
+            <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <div id="progress-detail" class="hint"></div>
+        </div>
+      </section>
+
+      <!-- Etape 3 : Resultats -->
+      <section id="results-section" class="card hidden">
+        <div class="card-head">
+          <div>
+            <h2 id="results-title">3. Images modifiées</h2>
+            <p id="results-meta" class="hint"></p>
+          </div>
+          <div class="row-gap">
+            <button id="refresh-job-btn" type="button" class="btn btn-ghost btn-sm">Actualiser</button>
+            <a id="open-gallery-link" class="btn btn-ghost btn-sm hidden" target="_blank" rel="noopener">Galerie HTML</a>
+            <button id="download-all-btn" type="button" class="btn btn-primary btn-sm hidden">
+              Tout télécharger (.zip)
+            </button>
+          </div>
+        </div>
+
+        <div id="results-events" class="events-strip hidden"></div>
+        <div id="results-container" class="results-stack"></div>
+      </section>
+
+      <!-- Historique -->
+      <section class="card">
+        <div class="card-head">
+          <h2>Historique des traitements récents</h2>
+          <button id="refresh-history-btn" type="button" class="btn btn-ghost btn-sm">Rafraîchir</button>
+        </div>
+        <div id="history-list" class="history-list">
+          <div class="hint">Chargement...</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Lightbox plein ecran -->
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Aperçu agrandi">
+    <div class="lightbox-inner">
+      <div class="lightbox-bar">
+        <strong id="lightbox-caption"></strong>
+        <div class="row-gap">
+          <a id="lightbox-download" class="btn btn-primary btn-sm hidden" download>Télécharger PNG</a>
+          <button id="lightbox-close" type="button" class="btn btn-ghost btn-sm">Fermer (Échap)</button>
+        </div>
+      </div>
+      <img id="lightbox-img" src="" alt="" />
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

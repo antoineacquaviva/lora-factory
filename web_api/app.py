@@ -1,0 +1,1193 @@
+"""Pure-WSGI serverless Cloud Run CPU orchestrator for lora-factory GitHub Pages UI.
+
+FinOps & Architecture invariants:
+- Pure Python WSGI (zero Flask/FastAPI/Uvicorn/Starlette/http.server imports), served by gunicorn.
+- Runs on CPU-only Cloud Run (scale-to-zero = $0 idle); GPU inference runs exclusively via
+  Google Cloud Batch L4 SPOT (`g2-standard-8`, `1x nvidia-l4`, `maxRunDuration`, GCS Fuse).
+- Vertex AI Gemini Vision auto-prompting uses `google-genai` in ADC mode (`vertexai=True`).
+- Application-layer Bearer token auth + short-lived HMAC-SHA256 signed media URLs so the
+  GCS bucket remains 100% private.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import io
+import json
+import mimetypes
+import os
+import re
+import time
+import urllib.parse
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from lora_factory.apply import (
+    ANTI_PHOTO_NEGATIVE_PROMPT,
+    CONTROLNET_CANNY_SDXL_MODEL,
+    DEFAULT_APPLY_DURATION_SECONDS,
+    DEFAULT_CONTROLNET_SCALES,
+    DEFAULT_IMG2IMG_STRENGTHS,
+    VALID_APPLY_MODES,
+    DescriberFn,
+    _sanitize_apply_job_id,
+    build_apply_batch_job_spec,
+    describe_pil_image_prompt,
+    gcs_uri_to_mount_path,
+)
+from lora_factory.caption import make_vertex_captioner
+from lora_factory.extract import SUPPORTED_IMAGE_EXTENSIONS
+from lora_factory.schemas import FilterSpec, load_spec
+from lora_factory.train import GCS_MOUNT_ROOT, SDXL_BASE_MODEL, worker_image_uri
+from web_api.gcp_client import GcpRestClient, GcpRestError
+
+StartResponse = Callable[[str, list[tuple[str, str]]], Any]
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_ALLOWED_ORIGINS = ("https://antoineacquaviva.github.io",)
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MiB per image
+MAX_IMAGES_PER_JOB = 12
+MAX_STRENGTHS_PER_JOB = 4
+MEDIA_URL_TTL_SECONDS = 3600
+
+SAFE_SPEC_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
+SAFE_JOB_RE = re.compile(r"^lf-apply-[a-z0-9-]{4,60}$")
+SAFE_REL_FILE_RE = re.compile(r"^(outputs|inputs)/[A-Za-z0-9._/-]{1,200}$")
+CHECKPOINT_STEP_RE = re.compile(r"_(\d{6,9})\.safetensors$")
+
+# Curated display metadata & recommended defaults for trained LoRA filters ("niveaux 1 et 2")
+FILTER_UI_PRESETS: dict[str, dict[str, Any]] = {
+    "amazonia_tribal": {
+        "level": 1,
+        "level_label": "Niveau 1",
+        "title": "Amazonia Tribal (Mixte)",
+        "subtitle": "Art tribal amazonien & art naif bresilien (peintures, textiles, motifs)",
+        "defaults": {
+            "controlnet_canny": {
+                "lora_scale": 1.35,
+                "strengths": [0.30, 0.40, 0.50],
+                "guidance_scale": 7.0,
+                "control_guidance_end": 0.85,
+                "num_inference_steps": 30,
+                "canny_low_threshold": 80,
+                "canny_high_threshold": 180,
+            },
+            "img2img": {
+                "lora_scale": 0.85,
+                "strengths": [0.45, 0.60, 0.75],
+                "guidance_scale": 6.5,
+                "num_inference_steps": 30,
+            },
+        },
+    },
+    "amazonia_tribal_graphic": {
+        "level": 2,
+        "level_label": "Niveau 2",
+        "title": "Amazonia Tribal Graphic 2D",
+        "subtitle": "2D graphique pur (Chico da Silva, aplats colores, motifs & pointilles)",
+        "defaults": {
+            "controlnet_canny": {
+                "lora_scale": 1.15,
+                "strengths": [0.35, 0.45, 0.60],
+                "guidance_scale": 7.0,
+                "control_guidance_end": 0.85,
+                "num_inference_steps": 30,
+                "canny_low_threshold": 80,
+                "canny_high_threshold": 180,
+            },
+            "img2img": {
+                "lora_scale": 0.85,
+                "strengths": [0.45, 0.60, 0.75],
+                "guidance_scale": 6.5,
+                "num_inference_steps": 30,
+            },
+        },
+    },
+}
+
+
+def _default_filter_ui_meta(spec: FilterSpec) -> dict[str, Any]:
+    preset = FILTER_UI_PRESETS.get(spec.name)
+    if preset is not None:
+        return preset
+    return {
+        "level": 99,
+        "level_label": "Filtre",
+        "title": spec.name.replace("_", " ").title(),
+        "subtitle": spec.description or f"Filtre LoRA ({spec.trigger_word})",
+        "defaults": {
+            "controlnet_canny": {
+                "lora_scale": 1.1,
+                "strengths": list(DEFAULT_CONTROLNET_SCALES),
+                "guidance_scale": 7.0,
+                "control_guidance_end": 0.85,
+                "num_inference_steps": 30,
+                "canny_low_threshold": 80,
+                "canny_high_threshold": 180,
+            },
+            "img2img": {
+                "lora_scale": 0.85,
+                "strengths": list(DEFAULT_IMG2IMG_STRENGTHS),
+                "guidance_scale": 6.5,
+                "num_inference_steps": 30,
+            },
+        },
+    }
+
+
+def sanitize_upload_filename(raw_name: str) -> str:
+    """Sanitize a user-provided image filename into a safe ASCII basename."""
+    base = Path(raw_name.replace("\\", "/")).name.strip()
+    if not base:
+        return "image.png"
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(base).stem).strip("._-")
+    if not stem:
+        stem = "image"
+    ext = Path(base).suffix.lower()
+    if ext not in SUPPORTED_IMAGE_EXTENSIONS:
+        ext = ".png"
+    return f"{stem[:80]}{ext}"
+
+
+def _parse_allowed_origins(raw: str | None) -> tuple[str, ...]:
+    if not raw or not raw.strip():
+        return DEFAULT_ALLOWED_ORIGINS
+    parts = [p.strip().rstrip("/") for p in raw.split(",") if p.strip()]
+    return tuple(parts) if parts else DEFAULT_ALLOWED_ORIGINS
+
+
+def _sign_media_token(
+    secret: str,
+    spec_name: str,
+    job_id: str,
+    rel_file: str,
+    expires_at: int,
+) -> str:
+    msg = f"{spec_name}|{job_id}|{rel_file}|{expires_at}".encode()
+    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def _verify_media_token(
+    secret: str,
+    spec_name: str,
+    job_id: str,
+    rel_file: str,
+    expires_at: int,
+    signature: str,
+    *,
+    now: float | None = None,
+) -> bool:
+    current = time.time() if now is None else now
+    if expires_at < int(current):
+        return False
+    expected = _sign_media_token(secret, spec_name, job_id, rel_file, expires_at)
+    return hmac.compare_digest(expected, signature)
+
+
+def _extract_rel_from_mount(mount_path: str, prefix: str, spec_name: str, job_id: str) -> str:
+    expected_root = f"{GCS_MOUNT_ROOT}/{prefix.strip('/')}/{spec_name}/apply/{job_id}/"
+    if mount_path.startswith(expected_root):
+        return mount_path.removeprefix(expected_root).lstrip("/")
+    marker = f"/apply/{job_id}/"
+    if marker in mount_path:
+        return mount_path.split(marker, 1)[1].lstrip("/")
+    return f"outputs/{Path(mount_path).name}"
+
+
+def _infer_spec_from_batch_job(job: dict[str, Any]) -> str | None:
+    labels = job.get("labels") or {}
+    if isinstance(labels, dict) and labels.get("filter"):
+        return str(labels["filter"])
+
+    try:
+        commands = job["taskGroups"][0]["taskSpec"]["runnables"][0]["container"]["commands"]
+    except (KeyError, IndexError, TypeError):
+        commands = []
+    for cmd in commands:
+        match = re.search(r"/([^/]+)/apply/(lf-apply-[^/]+)/", str(cmd))
+        if match:
+            return match.group(1)
+    return None
+
+
+def _discover_checkpoints_for_spec(
+    gcp: GcpRestClient,
+    spec: FilterSpec,
+) -> list[dict[str, Any]]:
+    """List trained SDXL .safetensors checkpoints in GCS sorted newest-first, final first."""
+    train_cfg = spec.training
+    prefix = f"{train_cfg.gcs_prefix.strip('/')}/{spec.name}/"
+    objects = gcp.gcs_list_objects(train_cfg.gcs_bucket, prefix)
+    found: list[dict[str, Any]] = []
+    pattern = re.compile(
+        rf"^{re.escape(prefix)}(lf-(?:train|smoke)-[^/]+)/output/"
+        rf"{re.escape(spec.name)}_sdxl/([^/]+\.safetensors)$"
+    )
+    for obj in objects:
+        name = str(obj.get("name", ""))
+        match = pattern.match(name)
+        if not match:
+            continue
+        job_id, filename = match.group(1), match.group(2)
+        step_match = CHECKPOINT_STEP_RE.search(filename)
+        is_final = step_match is None
+        step_num = int(step_match.group(1)) if step_match else None
+        label = "Final" if is_final else f"Étape {step_num}"
+        found.append(
+            {
+                "job_id": job_id,
+                "filename": filename,
+                "label": f"{label} ({job_id[-15:]})",
+                "short_label": label,
+                "is_final": is_final,
+                "step": step_num,
+                "size_bytes": int(obj.get("size", 0) or 0),
+                "gcs_uri": f"gs://{train_cfg.gcs_bucket}/{name}",
+            }
+        )
+
+    # Sort by newest training job_id desc, then final checkpoint first, then highest step desc
+    found.sort(
+        key=lambda item: (
+            str(item["job_id"]),
+            1 if item["is_final"] else 0,
+            int(item["step"] or 0),
+        ),
+        reverse=True,
+    )
+    return found
+
+
+class LoraStudioApp:
+    """WSGI application orchestrating the GitHub Pages UI -> GCS -> Cloud Batch L4 Spot."""
+
+    def __init__(
+        self,
+        *,
+        specs_dir: Path | None = None,
+        gcp: GcpRestClient | None = None,
+        access_token: str | None = None,
+        allowed_origins: tuple[str, ...] | None = None,
+        image_tag: str | None = None,
+        describer_factory: Callable[[FilterSpec, str], DescriberFn] | None = None,
+    ) -> None:
+        self.specs_dir = specs_dir if specs_dir is not None else REPO_ROOT / "specs"
+        self.gcp = (
+            gcp
+            if gcp is not None
+            else GcpRestClient(
+                project_id=os.environ.get("GCP_PROJECT_ID")
+                or os.environ.get("GOOGLE_CLOUD_PROJECT")
+            )
+        )
+        self.access_token = (
+            access_token
+            if access_token is not None
+            else os.environ.get("APP_ACCESS_TOKEN", "").strip()
+        )
+        self.allowed_origins = (
+            allowed_origins
+            if allowed_origins is not None
+            else _parse_allowed_origins(os.environ.get("ALLOWED_ORIGINS"))
+        )
+        self.image_tag = image_tag or os.environ.get("WORKER_IMAGE_TAG", "latest")
+        self.describer_factory = describer_factory or make_vertex_captioner
+        self.worker_script_path = REPO_ROOT / "src" / "lora_factory" / "worker_apply.py"
+        self._specs_cache = self._load_all_specs()
+
+    def _load_all_specs(self) -> dict[str, FilterSpec]:
+        loaded: dict[str, FilterSpec] = {}
+        if not self.specs_dir.is_dir():
+            return loaded
+        for yaml_path in sorted(self.specs_dir.glob("*.yaml")):
+            try:
+                spec = load_spec(yaml_path)
+            except Exception:  # noqa: BLE001
+                continue
+            loaded[spec.name] = spec
+        return loaded
+
+    def _default_region(self) -> str:
+        for spec in self._specs_cache.values():
+            return spec.training.gcp_region
+        return os.environ.get("GCP_REGION", "europe-west4")
+
+    # ------------------------------------------------------------------
+    # HTTP & Security Helpers
+    # ------------------------------------------------------------------
+
+    def _cors_headers(self, environ: dict[str, Any]) -> list[tuple[str, str]]:
+        origin = str(environ.get("HTTP_ORIGIN", "")).strip().rstrip("/")
+        headers: list[tuple[str, str]] = [
+            ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "no-referrer"),
+            ("Vary", "Origin"),
+        ]
+        if origin and origin in self.allowed_origins:
+            headers.extend(
+                [
+                    ("Access-Control-Allow-Origin", origin),
+                    ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+                    ("Access-Control-Allow-Headers", "Authorization, Content-Type"),
+                    ("Access-Control-Max-Age", "3600"),
+                ]
+            )
+        return headers
+
+    def _json_response(
+        self,
+        environ: dict[str, Any],
+        start_response: StartResponse,
+        status: str,
+        payload: dict[str, Any],
+    ) -> Iterable[bytes]:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = [
+            ("Content-Type", "application/json; charset=utf-8"),
+            ("Content-Length", str(len(body))),
+            ("Cache-Control", "no-store"),
+            *self._cors_headers(environ),
+        ]
+        start_response(status, headers)
+        return [body]
+
+    def _is_authorized(self, environ: dict[str, Any]) -> bool:
+        if not self.access_token:
+            return False
+        auth_header = str(environ.get("HTTP_AUTHORIZATION", "")).strip()
+        if not auth_header.startswith("Bearer "):
+            return False
+        provided = auth_header.removeprefix("Bearer ").strip()
+        return bool(provided) and hmac.compare_digest(provided, self.access_token)
+
+    def _read_body(self, environ: dict[str, Any], *, max_bytes: int) -> bytes:
+        raw_len = str(environ.get("CONTENT_LENGTH", "")).strip()
+        stream = environ["wsgi.input"]
+        if raw_len.isdigit():
+            length = int(raw_len)
+            if length > max_bytes:
+                raise ValueError(f"Payload too large ({length} bytes > limit {max_bytes} bytes)")
+            return stream.read(length)
+        data = stream.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"Payload exceeds maximum allowed size ({max_bytes} bytes)")
+        return data
+
+    def _read_json_body(
+        self, environ: dict[str, Any], *, max_bytes: int = 256 * 1024
+    ) -> dict[str, Any]:
+        raw = self._read_body(environ, max_bytes=max_bytes)
+        if not raw:
+            return {}
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON body must be an object")
+        return parsed
+
+    def _base_url(self, environ: dict[str, Any]) -> str:
+        proto = str(
+            environ.get("HTTP_X_FORWARDED_PROTO") or environ.get("wsgi.url_scheme") or "https"
+        )
+        host = str(environ.get("HTTP_X_FORWARDED_HOST") or environ.get("HTTP_HOST") or "").strip()
+        if not host:
+            return ""
+        return f"{proto}://{host}"
+
+    def _build_signed_media_url(
+        self,
+        environ: dict[str, Any],
+        spec_name: str,
+        job_id: str,
+        rel_file: str,
+        *,
+        download: bool = False,
+    ) -> str:
+        exp = int(time.time()) + MEDIA_URL_TTL_SECONDS
+        sig = _sign_media_token(self.access_token, spec_name, job_id, rel_file, exp)
+        query: dict[str, str] = {
+            "spec": spec_name,
+            "job": job_id,
+            "file": rel_file,
+            "exp": str(exp),
+            "sig": sig,
+        }
+        if download:
+            query["download"] = "1"
+        base = self._base_url(environ)
+        return f"{base}/api/media?{urllib.parse.urlencode(query)}"
+
+    # ------------------------------------------------------------------
+    # Route Handlers
+    # ------------------------------------------------------------------
+
+    def _handle_filters(
+        self, environ: dict[str, Any], start_response: StartResponse
+    ) -> Iterable[bytes]:
+        filters_out: list[dict[str, Any]] = []
+        for spec in self._specs_cache.values():
+            checkpoints = _discover_checkpoints_for_spec(self.gcp, spec)
+            if not checkpoints:
+                continue
+            ui_meta = _default_filter_ui_meta(spec)
+            filters_out.append(
+                {
+                    "name": spec.name,
+                    "level": ui_meta["level"],
+                    "level_label": ui_meta["level_label"],
+                    "title": ui_meta["title"],
+                    "subtitle": ui_meta["subtitle"],
+                    "description": spec.description,
+                    "trigger_word": spec.trigger_word,
+                    "mode": spec.mode.value,
+                    "gcp_region": spec.training.gcp_region,
+                    "default_lora_uri": checkpoints[0]["gcs_uri"],
+                    "checkpoints": checkpoints,
+                    "defaults": ui_meta["defaults"],
+                    "default_negative_prompt": ANTI_PHOTO_NEGATIVE_PROMPT,
+                }
+            )
+
+        filters_out.sort(key=lambda f: (int(f["level"]), str(f["name"])))
+        return self._json_response(
+            environ,
+            start_response,
+            "200 OK",
+            {
+                "project_id": self.gcp.project_id,
+                "region": self._default_region(),
+                "max_images_per_job": MAX_IMAGES_PER_JOB,
+                "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
+                "filters": filters_out,
+            },
+        )
+
+    def _handle_create_job(
+        self,
+        environ: dict[str, Any],
+        start_response: StartResponse,
+    ) -> Iterable[bytes]:
+        body = self._read_json_body(environ)
+        spec_name = str(body.get("filter", "")).strip()
+        if spec_name not in self._specs_cache:
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": f"Filtre inconnu : '{spec_name}'"},
+            )
+        spec = self._specs_cache[spec_name]
+        job_id = _sanitize_apply_job_id(spec.name)
+        return self._json_response(
+            environ,
+            start_response,
+            "201 Created",
+            {
+                "job_id": job_id,
+                "spec_name": spec.name,
+                "max_images": MAX_IMAGES_PER_JOB,
+                "max_upload_bytes": MAX_UPLOAD_BYTES,
+            },
+        )
+
+    def _handle_upload_input(
+        self,
+        environ: dict[str, Any],
+        start_response: StartResponse,
+        spec_name: str,
+        job_id: str,
+    ) -> Iterable[bytes]:
+        if spec_name not in self._specs_cache or not SAFE_JOB_RE.match(job_id):
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "Identifiant de filtre ou de job invalide."},
+            )
+        spec = self._specs_cache[spec_name]
+        train_cfg = spec.training
+        qs = urllib.parse.parse_qs(str(environ.get("QUERY_STRING", "")))
+        raw_filename = (qs.get("filename") or ["image.png"])[0]
+        safe_name = sanitize_upload_filename(raw_filename)
+
+        inputs_prefix = f"{train_cfg.gcs_prefix.strip('/')}/{spec.name}/apply/{job_id}/inputs/"
+        existing = self.gcp.gcs_list_objects(train_cfg.gcs_bucket, inputs_prefix)
+        existing_names = {Path(str(o.get("name", ""))).name for o in existing}
+        if len(existing_names) >= MAX_IMAGES_PER_JOB and safe_name not in existing_names:
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": f"Maximum {MAX_IMAGES_PER_JOB} images par lot atteint."},
+            )
+
+        data = self._read_body(environ, max_bytes=MAX_UPLOAD_BYTES)
+        if not data:
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "Fichier image vide."},
+            )
+
+        # Validate real image integrity with Pillow before storing on GCS
+        try:
+            with Image.open(io.BytesIO(data)) as img:
+                transposed = ImageOps.exif_transpose(img)
+                width, height = transposed.size
+                fmt = (img.format or "PNG").upper()
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": f"Fichier image invalide ({safe_name}) : {exc}"},
+            )
+
+        # Avoid overwriting an already-uploaded file with the same name
+        if safe_name in existing_names:
+            stem = Path(safe_name).stem
+            ext = Path(safe_name).suffix
+            idx = 2
+            while f"{stem}_{idx}{ext}" in existing_names:
+                idx += 1
+            safe_name = f"{stem}_{idx}{ext}"
+
+        content_type = mimetypes.guess_type(safe_name)[0] or "image/png"
+        obj_name = f"{inputs_prefix}{safe_name}"
+        self.gcp.gcs_upload_bytes(train_cfg.gcs_bucket, obj_name, data, content_type=content_type)
+        return self._json_response(
+            environ,
+            start_response,
+            "201 Created",
+            {
+                "filename": safe_name,
+                "size_bytes": len(data),
+                "width": width,
+                "height": height,
+                "format": fmt,
+            },
+        )
+
+    def _handle_submit_job(
+        self,
+        environ: dict[str, Any],
+        start_response: StartResponse,
+        spec_name: str,
+        job_id: str,
+    ) -> Iterable[bytes]:
+        if spec_name not in self._specs_cache or not SAFE_JOB_RE.match(job_id):
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "Identifiant de filtre ou de job invalide."},
+            )
+
+        spec = self._specs_cache[spec_name]
+        train_cfg = spec.training
+        body = self._read_json_body(environ)
+
+        mode = str(body.get("mode", "controlnet_canny")).strip()
+        if mode not in VALID_APPLY_MODES:
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": f"Mode invalide '{mode}'. Attendu : {', '.join(VALID_APPLY_MODES)}"},
+            )
+
+        raw_strengths = body.get("strengths")
+        if not isinstance(raw_strengths, list) or not (
+            1 <= len(raw_strengths) <= MAX_STRENGTHS_PER_JOB
+        ):
+            msg = f"Fournis entre 1 et {MAX_STRENGTHS_PER_JOB} valeurs d'intensité (0.05 à 0.98)."
+            return self._json_response(environ, start_response, "400 Bad Request", {"error": msg})
+        strengths: list[float] = []
+        for s in raw_strengths:
+            val = float(s)
+            if not (0.05 <= val <= 0.98):
+                return self._json_response(
+                    environ,
+                    start_response,
+                    "400 Bad Request",
+                    {"error": f"Intensité invalide ({val}) : doit être entre 0.05 et 0.98."},
+                )
+            strengths.append(round(val, 3))
+
+        lora_scale = float(body.get("lora_scale", 1.15 if mode == "controlnet_canny" else 0.85))
+        if not (0.1 <= lora_scale <= 2.5):
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "lora_scale doit être entre 0.1 et 2.5."},
+            )
+
+        num_steps = int(body.get("num_inference_steps", 30))
+        if not (10 <= num_steps <= 60):
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "num_inference_steps doit être entre 10 et 60."},
+            )
+
+        guidance_scale = float(
+            body.get("guidance_scale", 7.0 if mode == "controlnet_canny" else 6.5)
+        )
+        if not (1.0 <= guidance_scale <= 20.0):
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "guidance_scale doit être entre 1.0 et 20.0."},
+            )
+
+        control_guidance_end = float(body.get("control_guidance_end", 0.85))
+        if not (0.1 <= control_guidance_end <= 1.0):
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "control_guidance_end doit être entre 0.1 et 1.0."},
+            )
+
+        canny_low = int(body.get("canny_low_threshold", 80))
+        canny_high = int(body.get("canny_high_threshold", 180))
+        if not (10 <= canny_low < canny_high <= 255):
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "Seuils Canny invalides (10 <= low < high <= 255)."},
+            )
+
+        seed = int(body.get("seed", train_cfg.seed))
+        if seed < 0 or seed > 2_147_483_647:
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "seed doit être un entier positif."},
+            )
+
+        auto_prompt = bool(body.get("auto_prompt", True))
+        prompt_override = str(body.get("prompt_override") or "").strip()
+        negative_prompt = str(body.get("negative_prompt") or ANTI_PHOTO_NEGATIVE_PROMPT).strip()
+
+        # Verify uploaded inputs exist on GCS
+        gcs_rel_base = f"{train_cfg.gcs_prefix.strip('/')}/{spec.name}/apply/{job_id}"
+        inputs_prefix = f"{gcs_rel_base}/inputs/"
+        input_objs = [
+            obj
+            for obj in self.gcp.gcs_list_objects(train_cfg.gcs_bucket, inputs_prefix)
+            if Path(str(obj.get("name", ""))).suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
+        ]
+        input_objs.sort(key=lambda o: str(o.get("name", "")))
+        if not input_objs:
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "Aucune image trouvée pour ce lot. Charge d'abord au moins une image."},
+            )
+        if len(input_objs) > MAX_IMAGES_PER_JOB:
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": f"Trop d'images ({len(input_objs)} > {MAX_IMAGES_PER_JOB})."},
+            )
+
+        # Resolve trained LoRA .safetensors checkpoint URI
+        checkpoints = _discover_checkpoints_for_spec(self.gcp, spec)
+        if not checkpoints:
+            return self._json_response(
+                environ,
+                start_response,
+                "404 Not Found",
+                {"error": f"Aucun poids .safetensors entraîné trouvé sur GCS pour '{spec.name}'."},
+            )
+        requested_lora = str(body.get("lora_gcs_uri") or "").strip()
+        valid_uris = {cp["gcs_uri"] for cp in checkpoints}
+        if requested_lora:
+            if requested_lora not in valid_uris:
+                return self._json_response(
+                    environ,
+                    start_response,
+                    "400 Bad Request",
+                    {"error": "Le checkpoint LoRA sélectionné est introuvable pour ce filtre."},
+                )
+            resolved_lora_uri = requested_lora
+        else:
+            resolved_lora_uri = str(checkpoints[0]["gcs_uri"])
+        lora_mount_path = gcs_uri_to_mount_path(resolved_lora_uri, train_cfg.gcs_bucket)
+
+        # Build prompts (Vertex AI Gemini Vision ADC auto-prompt or manual override)
+        mount_base = f"{GCS_MOUNT_ROOT}/{gcs_rel_base}"
+        prompt_warnings: list[str] = []
+        active_describer: DescriberFn | None = None
+        if not prompt_override and auto_prompt:
+            active_describer = self.describer_factory(spec, self.gcp.project_id)
+
+        def _build_item(obj: dict[str, Any]) -> dict[str, str]:
+            obj_name = str(obj["name"])
+            filename = Path(obj_name).name
+            if prompt_override:
+                clean_p = prompt_override
+                if spec.trigger_word.lower() not in clean_p.lower():
+                    clean_p = f"{spec.trigger_word}, {clean_p}"
+                if mode == "controlnet_canny" and "stylized illustration" not in clean_p.lower():
+                    clean_p = f"{clean_p}, painted folk artwork, bold stylized illustration"
+                prompt_text = clean_p
+            elif active_describer is not None:
+                try:
+                    downloaded = self.gcp.gcs_download_bytes(train_cfg.gcs_bucket, obj_name)
+                    if downloaded is None:
+                        raise FileNotFoundError(obj_name)
+                    raw_bytes, _ = downloaded
+                    with Image.open(io.BytesIO(raw_bytes)) as opened:
+                        opened.load()
+                        prompt_text = describe_pil_image_prompt(
+                            opened,
+                            filename,
+                            spec,
+                            active_describer,
+                            mode=mode,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    prompt_warnings.append(f"{filename}: fallback prompt ({exc})")
+                    fallback = f"{spec.trigger_word}, full shot"
+                    if mode == "controlnet_canny":
+                        fallback = f"{fallback}, painted folk artwork, bold stylized illustration"
+                    prompt_text = fallback
+            else:
+                prompt_text = f"{spec.trigger_word}, full shot"
+                if mode == "controlnet_canny":
+                    prompt_text = f"{prompt_text}, painted folk artwork, bold stylized illustration"
+
+            return {
+                "filename": filename,
+                "input_mount_path": f"{mount_base}/inputs/{filename}",
+                "prompt": prompt_text,
+            }
+
+        if active_describer is not None and len(input_objs) > 1:
+            with ThreadPoolExecutor(max_workers=min(3, len(input_objs))) as pool:
+                config_items = list(pool.map(_build_item, input_objs))
+        else:
+            config_items = [_build_item(o) for o in input_objs]
+
+        # Stage worker_apply.py + apply_config.json + batch_job.json to GCS
+        worker_bytes = self.worker_script_path.read_bytes()
+        self.gcp.gcs_upload_bytes(
+            train_cfg.gcs_bucket,
+            f"{gcs_rel_base}/worker_apply.py",
+            worker_bytes,
+            content_type="text/x-python",
+        )
+
+        apply_cfg = {
+            "spec_name": spec.name,
+            "mode": mode,
+            "trigger_word": spec.trigger_word,
+            "base_model": SDXL_BASE_MODEL,
+            "controlnet_model": CONTROLNET_CANNY_SDXL_MODEL,
+            "control_guidance_end": control_guidance_end,
+            "canny_low_threshold": canny_low,
+            "canny_high_threshold": canny_high,
+            "lora_mount_path": lora_mount_path,
+            "output_mount_dir": f"{mount_base}/outputs",
+            "lora_scale": lora_scale,
+            "strengths": strengths,
+            "num_inference_steps": num_steps,
+            "guidance_scale": guidance_scale,
+            "negative_prompt": negative_prompt,
+            "seed": seed,
+            "items": config_items,
+        }
+        self.gcp.gcs_upload_bytes(
+            train_cfg.gcs_bucket,
+            f"{gcs_rel_base}/apply_config.json",
+            json.dumps(apply_cfg, indent=2).encode("utf-8"),
+            content_type="application/json",
+        )
+
+        image_uri = worker_image_uri(
+            self.gcp.project_id,
+            train_cfg.gcp_region,
+            train_cfg.artifact_registry_repo,
+            self.image_tag,
+        )
+        duration = min(DEFAULT_APPLY_DURATION_SECONDS, train_cfg.max_run_duration_seconds)
+        batch_spec = build_apply_batch_job_spec(
+            spec,
+            image_uri=image_uri,
+            worker_script_mount_path=f"{mount_base}/worker_apply.py",
+            config_mount_path=f"{mount_base}/apply_config.json",
+            max_run_duration_seconds=duration,
+            labels={
+                "app": "lora-factory",
+                "filter": spec.name,
+                "mode": mode,
+                "source": "web-ui",
+            },
+        )
+        self.gcp.gcs_upload_bytes(
+            train_cfg.gcs_bucket,
+            f"{gcs_rel_base}/batch_job.json",
+            json.dumps(batch_spec, indent=2).encode("utf-8"),
+            content_type="application/json",
+        )
+
+        submitted_job = self.gcp.batch_submit_job(train_cfg.gcp_region, job_id, batch_spec)
+        state = str((submitted_job.get("status") or {}).get("state") or "QUEUED")
+        console_url = (
+            f"https://console.cloud.google.com/storage/browser/{train_cfg.gcs_bucket}/"
+            f"{gcs_rel_base}/outputs"
+        )
+        return self._json_response(
+            environ,
+            start_response,
+            "202 Accepted",
+            {
+                "job_id": job_id,
+                "spec_name": spec.name,
+                "mode": mode,
+                "state": state,
+                "input_count": len(config_items),
+                "strengths": strengths,
+                "lora_scale": lora_scale,
+                "lora_gcs_uri": resolved_lora_uri,
+                "items": config_items,
+                "prompt_warnings": prompt_warnings,
+                "console_url": console_url,
+            },
+        )
+
+    def _handle_list_jobs(
+        self,
+        environ: dict[str, Any],
+        start_response: StartResponse,
+    ) -> Iterable[bytes]:
+        region = self._default_region()
+        raw_jobs = self.gcp.batch_list_jobs(region, page_size=40)
+        items: list[dict[str, Any]] = []
+        for job in raw_jobs:
+            full_name = str(job.get("name", ""))
+            job_id = full_name.rsplit("/", 1)[-1]
+            if not job_id.startswith("lf-apply-"):
+                continue
+            spec_name = _infer_spec_from_batch_job(job)
+            if not spec_name or spec_name not in self._specs_cache:
+                continue
+            status = job.get("status") or {}
+            labels = job.get("labels") or {}
+            ui_meta = _default_filter_ui_meta(self._specs_cache[spec_name])
+            items.append(
+                {
+                    "job_id": job_id,
+                    "spec_name": spec_name,
+                    "filter_title": f"{ui_meta['level_label']} — {ui_meta['title']}",
+                    "mode": labels.get("mode", ""),
+                    "state": str(status.get("state", "UNKNOWN")),
+                    "create_time": job.get("createTime"),
+                    "update_time": job.get("updateTime"),
+                }
+            )
+            if len(items) >= 20:
+                break
+
+        return self._json_response(environ, start_response, "200 OK", {"jobs": items})
+
+    def _handle_get_job(
+        self,
+        environ: dict[str, Any],
+        start_response: StartResponse,
+        spec_name: str,
+        job_id: str,
+    ) -> Iterable[bytes]:
+        if spec_name not in self._specs_cache or not SAFE_JOB_RE.match(job_id):
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "Identifiant de filtre ou de job invalide."},
+            )
+        spec = self._specs_cache[spec_name]
+        train_cfg = spec.training
+        batch_job = self.gcp.batch_get_job(train_cfg.gcp_region, job_id)
+        if batch_job is None:
+            return self._json_response(
+                environ,
+                start_response,
+                "404 Not Found",
+                {"error": f"Job introuvable : {job_id}"},
+            )
+
+        status_block = batch_job.get("status") or {}
+        state = str(status_block.get("state", "UNKNOWN"))
+        events = [
+            {
+                "time": ev.get("eventTime"),
+                "type": ev.get("type"),
+                "description": ev.get("description"),
+            }
+            for ev in (status_block.get("statusEvents") or [])
+        ]
+
+        gcs_rel_base = f"{train_cfg.gcs_prefix.strip('/')}/{spec.name}/apply/{job_id}"
+        apply_cfg = self.gcp.gcs_download_json(
+            train_cfg.gcs_bucket, f"{gcs_rel_base}/apply_config.json"
+        )
+        summary = self.gcp.gcs_download_json(
+            train_cfg.gcs_bucket, f"{gcs_rel_base}/outputs/apply_summary.json"
+        )
+
+        signed_records: list[dict[str, Any]] = []
+        gallery_url: str | None = None
+        if summary and isinstance(summary.get("records"), list):
+            for rec in summary["records"]:
+                orig_rel = _extract_rel_from_mount(
+                    str(rec.get("original_copy_path", "")),
+                    train_cfg.gcs_prefix,
+                    spec.name,
+                    job_id,
+                )
+                canny_raw = rec.get("canny_path")
+                canny_url: str | None = None
+                if canny_raw:
+                    canny_rel = _extract_rel_from_mount(
+                        str(canny_raw), train_cfg.gcs_prefix, spec.name, job_id
+                    )
+                    canny_url = self._build_signed_media_url(environ, spec.name, job_id, canny_rel)
+
+                variants_out: list[dict[str, Any]] = []
+                for var in rec.get("variants", []):
+                    out_rel = _extract_rel_from_mount(
+                        str(var.get("output_path", "")),
+                        train_cfg.gcs_prefix,
+                        spec.name,
+                        job_id,
+                    )
+                    variants_out.append(
+                        {
+                            "strength": var.get("strength"),
+                            "label": var.get("label"),
+                            "filename": Path(out_rel).name,
+                            "preview_url": self._build_signed_media_url(
+                                environ, spec.name, job_id, out_rel, download=False
+                            ),
+                            "download_url": self._build_signed_media_url(
+                                environ, spec.name, job_id, out_rel, download=True
+                            ),
+                        }
+                    )
+
+                signed_records.append(
+                    {
+                        "source_filename": rec.get("source_filename"),
+                        "width": rec.get("width"),
+                        "height": rec.get("height"),
+                        "prompt": rec.get("prompt"),
+                        "original_url": self._build_signed_media_url(
+                            environ, spec.name, job_id, orig_rel, download=False
+                        ),
+                        "canny_url": canny_url,
+                        "variants": variants_out,
+                    }
+                )
+            if state == "SUCCEEDED":
+                gallery_url = self._build_signed_media_url(
+                    environ, spec.name, job_id, "outputs/gallery.html", download=False
+                )
+
+        ui_meta = _default_filter_ui_meta(spec)
+        return self._json_response(
+            environ,
+            start_response,
+            "200 OK",
+            {
+                "job_id": job_id,
+                "spec_name": spec.name,
+                "filter_title": f"{ui_meta['level_label']} — {ui_meta['title']}",
+                "state": state,
+                "create_time": batch_job.get("createTime"),
+                "update_time": batch_job.get("updateTime"),
+                "events": events,
+                "config": {
+                    "mode": (apply_cfg or {}).get("mode")
+                    or (summary or {}).get("meta", {}).get("mode"),
+                    "lora_scale": (apply_cfg or {}).get("lora_scale"),
+                    "strengths": (apply_cfg or {}).get("strengths") or [],
+                    "num_inference_steps": (apply_cfg or {}).get("num_inference_steps"),
+                    "guidance_scale": (apply_cfg or {}).get("guidance_scale"),
+                    "seed": (apply_cfg or {}).get("seed"),
+                    "expected_count": len((apply_cfg or {}).get("items") or []),
+                },
+                "completed_count": len(signed_records),
+                "records": signed_records,
+                "gallery_url": gallery_url,
+            },
+        )
+
+    def _handle_media(
+        self,
+        environ: dict[str, Any],
+        start_response: StartResponse,
+    ) -> Iterable[bytes]:
+        qs = urllib.parse.parse_qs(str(environ.get("QUERY_STRING", "")))
+        spec_name = (qs.get("spec") or [""])[0]
+        job_id = (qs.get("job") or [""])[0]
+        rel_file = (qs.get("file") or [""])[0]
+        exp_raw = (qs.get("exp") or ["0"])[0]
+        sig = (qs.get("sig") or [""])[0]
+        download = (qs.get("download") or ["0"])[0] == "1"
+
+        if (
+            spec_name not in self._specs_cache
+            or not SAFE_SPEC_RE.match(spec_name)
+            or not SAFE_JOB_RE.match(job_id)
+            or not SAFE_REL_FILE_RE.match(rel_file)
+            or ".." in Path(rel_file).parts
+        ):
+            return self._json_response(
+                environ, start_response, "400 Bad Request", {"error": "Paramètres média invalides."}
+            )
+
+        try:
+            exp = int(exp_raw)
+        except ValueError:
+            return self._json_response(
+                environ, start_response, "400 Bad Request", {"error": "Paramètre exp invalide."}
+            )
+
+        if not self.access_token or not _verify_media_token(
+            self.access_token, spec_name, job_id, rel_file, exp, sig
+        ):
+            return self._json_response(
+                environ,
+                start_response,
+                "403 Forbidden",
+                {"error": "Lien média expiré ou invalide."},
+            )
+
+        spec = self._specs_cache[spec_name]
+        train_cfg = spec.training
+        obj_name = f"{train_cfg.gcs_prefix.strip('/')}/{spec.name}/apply/{job_id}/{rel_file}"
+        downloaded = self.gcp.gcs_download_bytes(train_cfg.gcs_bucket, obj_name)
+        if downloaded is None:
+            return self._json_response(
+                environ, start_response, "404 Not Found", {"error": "Fichier introuvable."}
+            )
+        payload, gcs_ctype = downloaded
+        guessed = mimetypes.guess_type(rel_file)[0]
+        content_type = guessed or gcs_ctype or "application/octet-stream"
+        headers: list[tuple[str, str]] = [
+            ("Content-Type", content_type),
+            ("Content-Length", str(len(payload))),
+            ("Cache-Control", "private, max-age=300"),
+            *self._cors_headers(environ),
+        ]
+        if download:
+            safe_dl = Path(rel_file).name.replace('"', "")
+            headers.append(("Content-Disposition", f'attachment; filename="{safe_dl}"'))
+        start_response("200 OK", headers)
+        return [payload]
+
+    # ------------------------------------------------------------------
+    # WSGI Entrypoint
+    # ------------------------------------------------------------------
+
+    def __call__(self, environ: dict[str, Any], start_response: StartResponse) -> Iterable[bytes]:
+        method = str(environ.get("REQUEST_METHOD", "GET")).upper()
+        path = str(environ.get("PATH_INFO", "/")).rstrip("/") or "/"
+
+        if method == "OPTIONS":
+            start_response("204 No Content", self._cors_headers(environ))
+            return [b""]
+
+        try:
+            if method == "GET" and path in ("/", "/api/health"):
+                return self._json_response(
+                    environ,
+                    start_response,
+                    "200 OK",
+                    {"status": "ok", "service": "lora-factory-web-api", "version": "2.0.0"},
+                )
+
+            if method == "GET" and path == "/api/media":
+                return self._handle_media(environ, start_response)
+
+            if not self._is_authorized(environ):
+                return self._json_response(
+                    environ,
+                    start_response,
+                    "401 Unauthorized",
+                    {"error": "Mot de passe / jeton d'accès requis ou invalide."},
+                )
+
+            if method == "GET" and path == "/api/filters":
+                return self._handle_filters(environ, start_response)
+
+            if method == "POST" and path == "/api/jobs":
+                return self._handle_create_job(environ, start_response)
+
+            if method == "GET" and path == "/api/jobs":
+                return self._handle_list_jobs(environ, start_response)
+
+            parts = [p for p in path.split("/") if p]
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "jobs":
+                spec_name, job_id = parts[2], parts[3]
+                if method == "GET":
+                    return self._handle_get_job(environ, start_response, spec_name, job_id)
+
+            if len(parts) == 5 and parts[0] == "api" and parts[1] == "jobs":
+                spec_name, job_id, action = parts[2], parts[3], parts[4]
+                if method == "POST" and action == "inputs":
+                    return self._handle_upload_input(environ, start_response, spec_name, job_id)
+                if method == "POST" and action == "submit":
+                    return self._handle_submit_job(environ, start_response, spec_name, job_id)
+
+            return self._json_response(
+                environ, start_response, "404 Not Found", {"error": f"Route inconnue : {path}"}
+            )
+        except ValueError as exc:
+            return self._json_response(
+                environ, start_response, "400 Bad Request", {"error": str(exc)}
+            )
+        except GcpRestError as exc:
+            status = (
+                f"{exc.status_code} Upstream Error"
+                if 400 <= exc.status_code < 600
+                else "502 Bad Gateway"
+            )
+            return self._json_response(environ, start_response, status, {"error": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            return self._json_response(
+                environ,
+                start_response,
+                "500 Internal Server Error",
+                {"error": f"Erreur interne : {exc}"},
+            )
+
+
+def create_app() -> LoraStudioApp:
+    """Factory used by gunicorn (`gunicorn web_api.app:application`)."""
+    return LoraStudioApp()
+
+
+_APP_SINGLETON: LoraStudioApp | None = None
+
+
+def application(environ: dict[str, Any], start_response: StartResponse) -> Iterable[bytes]:
+    """Lazy-initialized WSGI callable for gunicorn on Cloud Run."""
+    global _APP_SINGLETON
+    if _APP_SINGLETON is None:
+        _APP_SINGLETON = create_app()
+    return _APP_SINGLETON(environ, start_response)

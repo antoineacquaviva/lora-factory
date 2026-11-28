@@ -1,0 +1,20 @@
+# Exclude local runs, datasets, git history, virtualenvs, and static UI from Cloud Run builds
+.git/
+.venv/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.pyc
+runs/
+data/
+docs/
+docker/
+tests/
+scripts/
+.agents/
+.github/
+uv.lock
+*.safetensors
+*.ckpt
+*.pt
+*.zip

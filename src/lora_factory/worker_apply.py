@@ -246,6 +246,8 @@ def run_gpu_apply(config_path: Path) -> int:
     base_model = cfg.get("base_model", "stabilityai/stable-diffusion-xl-base-1.0")
     controlnet_model_id = cfg.get("controlnet_model", "diffusers/controlnet-canny-sdxl-1.0")
     control_guidance_end = float(cfg.get("control_guidance_end", 0.85))
+    canny_low_threshold = int(cfg.get("canny_low_threshold", 80))
+    canny_high_threshold = int(cfg.get("canny_high_threshold", 180))
     lora_scale = float(cfg.get("lora_scale", 1.1 if mode == "controlnet_canny" else 0.85))
     num_steps = int(cfg.get("num_inference_steps", 30))
     guidance = float(cfg.get("guidance_scale", 7.0 if mode == "controlnet_canny" else 6.5))
@@ -258,6 +260,20 @@ def run_gpu_apply(config_path: Path) -> int:
     )
     seed = int(cfg.get("seed", 42))
     strengths = [float(s) for s in cfg.get("strengths", [0.45, 0.65, 0.85])]
+    meta = {
+        "spec_name": cfg["spec_name"],
+        "mode": mode,
+        "trigger_word": cfg["trigger_word"],
+        "lora_filename": lora_path.name,
+        "lora_scale": lora_scale,
+        "strengths": strengths,
+        "num_inference_steps": num_steps,
+        "guidance_scale": guidance,
+        "control_guidance_end": control_guidance_end,
+        "canny_low_threshold": canny_low_threshold,
+        "canny_high_threshold": canny_high_threshold,
+        "seed": seed,
+    }
 
     t0 = time.perf_counter()
     if mode == "controlnet_canny":
@@ -312,7 +328,11 @@ def run_gpu_apply(config_path: Path) -> int:
         canny_img: Image.Image | None = None
         canny_path: Path | None = None
         if mode == "controlnet_canny":
-            canny_img = extract_canny_image(resized)
+            canny_img = extract_canny_image(
+                resized,
+                low_threshold=canny_low_threshold,
+                high_threshold=canny_high_threshold,
+            )
             canny_path = edges_dir / f"{src_path.stem}__canny.png"
             canny_img.save(canny_path, format="PNG")
 
@@ -365,18 +385,12 @@ def run_gpu_apply(config_path: Path) -> int:
                 "variants": variants,
             }
         )
+        # Persist incremental summary so web clients can display completed images progressively
+        (output_dir / "apply_summary.json").write_text(
+            json.dumps({"meta": meta, "records": records}, indent=2),
+            encoding="utf-8",
+        )
 
-    meta = {
-        "spec_name": cfg["spec_name"],
-        "mode": mode,
-        "trigger_word": cfg["trigger_word"],
-        "lora_filename": lora_path.name,
-        "lora_scale": lora_scale,
-        "strengths": strengths,
-        "num_inference_steps": num_steps,
-        "guidance_scale": guidance,
-        "seed": seed,
-    }
     gallery_path = render_comparison_gallery(records, output_dir / "gallery.html", meta)
     (output_dir / "apply_summary.json").write_text(
         json.dumps({"meta": meta, "records": records}, indent=2),

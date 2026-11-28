@@ -128,6 +128,11 @@ def gcs_uri_to_mount_path(gcs_uri: str, expected_bucket: str) -> str:
     return f"{GCS_MOUNT_ROOT}/{rel}"
 
 
+def _sanitize_gcp_label(value: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9_-]+", "-", value.lower()).strip("-_")
+    return (cleaned or "unknown")[:63]
+
+
 def build_apply_batch_job_spec(
     spec: FilterSpec,
     *,
@@ -135,6 +140,7 @@ def build_apply_batch_job_spec(
     worker_script_mount_path: str,
     config_mount_path: str,
     max_run_duration_seconds: int = DEFAULT_APPLY_DURATION_SECONDS,
+    labels: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build a FinOps-hardened Cloud Batch L4 Spot JSON spec for batch img2img stylization."""
     train_cfg = spec.training
@@ -148,7 +154,7 @@ def build_apply_batch_job_spec(
         )
         raise ValueError(msg)
 
-    return {
+    job_spec: dict[str, Any] = {
         "taskGroups": [
             {
                 "taskSpec": {
@@ -211,6 +217,40 @@ def build_apply_batch_job_spec(
             "destination": "CLOUD_LOGGING",
         },
     }
+    if labels:
+        job_spec["labels"] = {
+            _sanitize_gcp_label(k): _sanitize_gcp_label(v) for k, v in labels.items() if k.strip()
+        }
+    return job_spec
+
+
+def describe_pil_image_prompt(
+    image: Image.Image,
+    filename: str,
+    spec: FilterSpec,
+    describer: DescriberFn,
+    *,
+    mode: str = "controlnet_canny",
+) -> str:
+    """Describe an in-memory PIL image via Vertex AI captioner and format the stylization prompt."""
+    w, h = image.size
+    dummy_crop = CropRecord(
+        crop_id=Path(filename).stem or "input",
+        source_image=filename,
+        scale=CropScale.FULL_SHOT,
+        box_2d=BoundingBox2D(ymin=0, xmin=0, ymax=1000, xmax=1000),
+        width=max(1, w),
+        height=max(1, h),
+        bucket_ratio="1:1",
+    )
+    raw_tags = describer(image, dummy_crop, spec)
+    norm = normalize_tags(raw_tags, trigger_word=spec.trigger_word, max_tags=18)
+    clean, _ = filter_forbidden_terms(norm, spec.captioning.forbidden_terms)
+    clean_no_scale = [t for t in clean if t not in ALL_SCALE_TAGS]
+    prompt_text = ", ".join([spec.trigger_word, *clean_no_scale, "full shot"])
+    if mode == "controlnet_canny":
+        prompt_text = f"{prompt_text}, painted folk artwork, bold stylized illustration"
+    return prompt_text
 
 
 def _describe_input_image(
@@ -220,21 +260,13 @@ def _describe_input_image(
 ) -> str:
     with Image.open(img_path) as opened:
         opened.load()
-        w, h = opened.size
-        dummy_crop = CropRecord(
-            crop_id=img_path.stem,
-            source_image=img_path.name,
-            scale=CropScale.FULL_SHOT,
-            box_2d=BoundingBox2D(ymin=0, xmin=0, ymax=1000, xmax=1000),
-            width=w,
-            height=h,
-            bucket_ratio="1:1",
+        return describe_pil_image_prompt(
+            opened,
+            img_path.name,
+            spec,
+            describer,
+            mode="img2img",
         )
-        raw_tags = describer(opened, dummy_crop, spec)
-    norm = normalize_tags(raw_tags, trigger_word=spec.trigger_word, max_tags=18)
-    clean, _ = filter_forbidden_terms(norm, spec.captioning.forbidden_terms)
-    clean_no_scale = [t for t in clean if t not in ALL_SCALE_TAGS]
-    return ", ".join([spec.trigger_word, *clean_no_scale, "full shot"])
 
 
 def _sanitize_apply_job_id(spec_name: str) -> str:

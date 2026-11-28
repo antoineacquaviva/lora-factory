@@ -1,0 +1,23 @@
+# Remote Google Cloud Build specification for lora-factory CPU Cloud Run orchestrator.
+# Submit from repository root:
+#   gcloud builds submit . --config web_api/cloudbuild.yaml --ignore-file=web_api/.gcloudignore
+steps:
+  - name: "gcr.io/cloud-builders/docker"
+    args:
+      - "build"
+      - "--file"
+      - "web_api/Dockerfile"
+      - "--tag"
+      - "${_IMAGE_URI}"
+      - "."
+
+images:
+  - "${_IMAGE_URI}"
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+timeout: "900s"
+
+substitutions:
+  _IMAGE_URI: "europe-west4-docker.pkg.dev/amazonia-sim/lora-factory/web-api:latest"
