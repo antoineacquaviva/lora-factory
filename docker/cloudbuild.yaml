@@ -1,0 +1,24 @@
+# Remote Google Cloud Build specification for lora-factory v2 ai-toolkit GPU worker.
+# Submit from repository root:
+#   gcloud builds submit docker/ --config docker/cloudbuild.yaml --substitutions=_IMAGE_URI=...
+steps:
+  - name: "gcr.io/cloud-builders/docker"
+    args:
+      - "build"
+      - "--file"
+      - "Dockerfile"
+      - "--tag"
+      - "${_IMAGE_URI}"
+      - "."
+
+images:
+  - "${_IMAGE_URI}"
+
+options:
+  machineType: "E2_HIGHCPU_8"
+  logging: CLOUD_LOGGING_ONLY
+
+timeout: "2400s"
+
+substitutions:
+  _IMAGE_URI: "europe-west4-docker.pkg.dev/amazonia-sim/lora-factory/ai-toolkit-worker:latest"

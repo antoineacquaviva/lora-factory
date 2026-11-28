@@ -15,6 +15,7 @@ from lora_factory.caption import run_captioning
 from lora_factory.dataset import export_dataset
 from lora_factory.extract import run_extraction
 from lora_factory.schemas import CropScale, load_spec
+from lora_factory.train import run_training, submit_cloud_build
 
 app = typer.Typer(
     name="lora-factory",
@@ -33,6 +34,36 @@ ExportOpt = Annotated[
         "--export/--no-export",
         help="Automatically export clean ai-toolkit dataset after captioning.",
     ),
+]
+SmokeTestOpt = Annotated[
+    bool,
+    typer.Option(
+        "--smoke-test",
+        help="Run a minimal 50-step smoke test (maxRunDuration <= 1800s) before full training.",
+    ),
+]
+DryRunOpt = Annotated[
+    bool,
+    typer.Option(
+        "--dry-run",
+        help="Generate ai-toolkit YAMLs and Cloud Batch JSON without submitting a GPU job.",
+    ),
+]
+SyncOpt = Annotated[
+    bool,
+    typer.Option("--sync/--no-sync", help="Synchronize dataset and configs to GCS via rsync."),
+]
+TagOpt = Annotated[
+    str,
+    typer.Option("--tag", help="Artifact Registry tag for the ai-toolkit worker image."),
+]
+RegionOpt = Annotated[
+    str,
+    typer.Option("--region", help="GCP region for Artifact Registry and GPU training."),
+]
+RepoOpt = Annotated[
+    str,
+    typer.Option("--repo", help="Artifact Registry Docker repository name."),
 ]
 
 
@@ -167,9 +198,69 @@ def audit(spec_path: SpecArg) -> None:
     typer.echo(f"  active crops:  {active} | blacklisted: {blacklisted}")
 
 
+@app.command(name="build-worker")
+def build_worker(
+    project: ProjectOpt = None,
+    region: RegionOpt = "europe-west4",
+    repo: RepoOpt = "lora-factory",
+    tag: TagOpt = "latest",
+) -> None:
+    """Build and push the ai-toolkit worker image remotely via Google Cloud Build."""
+    start = time.perf_counter()
+    repo_root = Path.cwd()
+    try:
+        image_uri = submit_cloud_build(
+            repo_root,
+            project_id=project,
+            region=region,
+            repo=repo,
+            tag=tag,
+        )
+    except (FileNotFoundError, RuntimeError) as exc:
+        typer.secho(f"CLOUD BUILD FAILED: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    elapsed = time.perf_counter() - start
+    typer.secho(f"WORKER IMAGE READY: {image_uri} ({elapsed:.1f}s)", fg=typer.colors.GREEN)
+
+
 @app.command()
-def train(spec_path: SpecArg) -> None:
-    """Sync dataset to GCS and launch Cloud Batch L4 Spot ai-toolkit job (Jalon 3)."""
-    _ = _load_or_exit(spec_path)
-    typer.secho("`train` sera implemente au Jalon 3.", fg=typer.colors.YELLOW, err=True)
-    raise typer.Exit(code=2)
+def train(
+    spec_path: SpecArg,
+    project: ProjectOpt = None,
+    smoke_test: SmokeTestOpt = False,
+    dry_run: DryRunOpt = False,
+    sync: SyncOpt = True,
+    tag: TagOpt = "latest",
+) -> None:
+    """Sync dataset to GCS and launch Cloud Batch L4 Spot ai-toolkit training job."""
+    spec = _load_or_exit(spec_path)
+    try:
+        plan = run_training(
+            spec,
+            project_id=project,
+            smoke_test=smoke_test,
+            dry_run=dry_run,
+            sync_gcs=sync,
+            image_tag=tag,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        typer.secho(f"TRAIN FAILED: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    status_label = (
+        "SUBMITTED" if plan.submitted else ("DRY-RUN READY" if dry_run else "BLOCKED (GPU QUOTA)")
+    )
+    color = typer.colors.GREEN if plan.submitted or dry_run else typer.colors.YELLOW
+    typer.secho(f"TRAIN {status_label}: {plan.job_id}", fg=color)
+    typer.echo(f"  region / gpu:  {plan.region} | g2-standard-8 (1x nvidia-l4, SPOT)")
+    typer.echo(
+        f"  steps / cap:   {plan.effective_steps} steps | max={plan.max_run_duration_seconds}s"
+    )
+    typer.echo(f"  worker image:  {plan.image_uri}")
+    typer.echo(f"  gcs run uri:   {plan.gcs_run_uri} (synced={plan.synced_to_gcs})")
+    typer.echo(f"  batch config:  {plan.batch_job_path}")
+    typer.echo(f"  quota status:  {plan.quota_message}")
+
+    if not plan.quota_ok:
+        raise typer.Exit(code=3)
