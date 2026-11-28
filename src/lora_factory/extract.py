@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
@@ -141,6 +142,30 @@ def make_vertex_detector(spec: FilterSpec, project_id: str | None = None) -> Det
     return _detect
 
 
+def sync_gcs_raw_images(gcs_uri: str, local_cache_dir: Path) -> Path:
+    """Download raw images from a gs:// URI into a local cache folder via gcloud storage rsync."""
+    local_cache_dir.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [
+            "gcloud",
+            "--quiet",
+            "storage",
+            "rsync",
+            "--recursive",
+            gcs_uri.rstrip("/"),
+            str(local_cache_dir),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    if proc.returncode != 0:
+        msg = f"Failed to sync raw images from {gcs_uri}: {proc.stderr.strip()}"
+        raise RuntimeError(msg)
+    return local_cache_dir
+
+
 def discover_raw_images(raw_dir: Path) -> list[Path]:
     """Return sorted list of supported image files inside raw_dir."""
     if not raw_dir.is_dir():
@@ -212,14 +237,17 @@ def run_extraction(
 ) -> DatasetManifest:
     """Execute Stage 1 (`extract`): Vertex AI box_2d detection + local Pillow bucketing."""
     root = base_dir if base_dir is not None else Path.cwd()
-    raw_path = Path(spec.raw_images_dir)
-    raw_dir = raw_path if raw_path.is_absolute() else root / raw_path
+    run_dir = spec.run_dir(root)
+    if spec.raw_images_dir.startswith("gs://"):
+        raw_dir = sync_gcs_raw_images(spec.raw_images_dir, run_dir / "raw_cache")
+    else:
+        raw_path = Path(spec.raw_images_dir)
+        raw_dir = raw_path if raw_path.is_absolute() else root / raw_path
     image_paths = discover_raw_images(raw_dir)
     if not image_paths:
         msg = f"No supported images found in {raw_dir}"
         raise ValueError(msg)
 
-    run_dir = spec.run_dir(root)
     crops_dir = run_dir / "crops"
     crops_dir.mkdir(parents=True, exist_ok=True)
 

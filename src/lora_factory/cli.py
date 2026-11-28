@@ -15,7 +15,7 @@ from lora_factory.caption import run_captioning
 from lora_factory.dataset import export_dataset
 from lora_factory.extract import run_extraction
 from lora_factory.schemas import CropScale, load_spec
-from lora_factory.train import run_training, submit_cloud_build
+from lora_factory.train import pull_training_outputs, run_training, submit_cloud_build
 
 app = typer.Typer(
     name="lora-factory",
@@ -264,3 +264,37 @@ def train(
 
     if not plan.quota_ok:
         raise typer.Exit(code=3)
+
+
+@app.command()
+def pull(
+    spec_path: SpecArg,
+    job_id: Annotated[
+        str | None,
+        typer.Option("--job-id", help="Specific Cloud Batch job ID (defaults to latest run)."),
+    ] = None,
+    include_optimizer: Annotated[
+        bool,
+        typer.Option("--include-optimizer", help="Also download optimizer.pt checkpoint."),
+    ] = False,
+) -> None:
+    """Download trained .safetensors LoRA weights and sample images from GCS to local runs/."""
+    spec = _load_or_exit(spec_path)
+    try:
+        res = pull_training_outputs(
+            spec,
+            job_id=job_id,
+            include_optimizer=include_optimizer,
+        )
+    except (FileNotFoundError, RuntimeError) as exc:
+        typer.secho(f"PULL FAILED: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.secho(f"OUTPUTS PULLED: {res.local_output_dir}", fg=typer.colors.GREEN)
+    typer.echo(f"  job_id:        {res.job_id}")
+    typer.echo(f"  safetensors:   {len(res.safetensors_files)} file(s)")
+    for sf in res.safetensors_files:
+        size_mb = sf.stat().st_size / (1024 * 1024)
+        typer.echo(f"    - {sf} ({size_mb:.1f} MB)")
+    typer.echo(f"  samples:       {len(res.sample_images)} image(s)")
+    typer.echo(f"  gcs console:   {res.console_url}")

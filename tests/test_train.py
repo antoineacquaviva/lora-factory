@@ -179,3 +179,51 @@ def test_docker_and_cloudbuild_files_obey_remote_build_governance() -> None:
     assert "entrypoint.py" in dockerfile
     assert cloudbuild["options"]["machineType"] == "E2_HIGHCPU_8"
     assert cloudbuild["images"] == ["${_IMAGE_URI}"]
+
+
+def test_gcs_raw_images_sync_and_pull_outputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import lora_factory.extract as extract_mod
+    import lora_factory.train as train_mod
+
+    spec = _sample_spec(tmp_path).model_copy(
+        update={"raw_images_dir": "gs://amazonia-sim-runs/lora-factory/inbox/linocut_gpu"}
+    )
+
+    def _fake_sync_raw(_gcs_uri: str, cache_dir: Path) -> Path:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        im = Image.new("RGB", (640, 640), (235, 230, 220))
+        im.save(cache_dir / "from_gcs.png")
+        return cache_dir
+
+    monkeypatch.setattr(extract_mod, "sync_gcs_raw_images", _fake_sync_raw)
+    manifest = run_extraction(spec, base_dir=tmp_path, detector=lambda _im, _sp: [])
+    assert [s.filename for s in manifest.source_images] == ["from_gcs.png"]
+
+    def _fake_gcloud(args: list[str], timeout: int = 180) -> tuple[int, str, str]:
+        _ = timeout
+        if args[:2] == ["storage", "ls"]:
+            return (
+                0,
+                "gs://amazonia-sim-runs/lora-factory/linocut_gpu/lf-train-01/\n"
+                "gs://amazonia-sim-runs/lora-factory/linocut_gpu/lf-train-02/\n",
+                "",
+            )
+        if args[:2] == ["storage", "rsync"]:
+            dest = Path(args[-1])
+            model_dir = dest / "linocut_gpu_sdxl"
+            (model_dir / "samples").mkdir(parents=True, exist_ok=True)
+            (model_dir / "linocut_gpu_sdxl.safetensors").write_bytes(b"fake-weights")
+            (model_dir / "samples" / "step50.jpg").write_bytes(b"fake-jpg")
+            return 0, "", ""
+        return 1, "", "unexpected command"
+
+    monkeypatch.setattr(train_mod, "_run_gcloud", _fake_gcloud)
+    res = train_mod.pull_training_outputs(spec, base_dir=tmp_path)
+    assert res.job_id == "lf-train-02"
+    assert len(res.safetensors_files) == 1
+    assert res.safetensors_files[0].name == "linocut_gpu_sdxl.safetensors"
+    assert len(res.sample_images) == 1
+    assert "console.cloud.google.com/storage/browser" in res.console_url

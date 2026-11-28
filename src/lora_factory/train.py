@@ -487,6 +487,85 @@ def _sanitize_job_id(spec_name: str, smoke_test: bool) -> str:
     return f"{prefix}-{slug}-{ts}"
 
 
+@dataclass(frozen=True)
+class PullResult:
+    """Summary of trained LoRA weights and sample images fetched from GCS."""
+
+    job_id: str
+    gcs_output_uri: str
+    local_output_dir: Path
+    safetensors_files: list[Path]
+    sample_images: list[Path]
+    console_url: str
+
+
+def find_latest_gcs_job_id(spec: FilterSpec) -> str:
+    """Return the most recent job_id directory under gs://<bucket>/<prefix>/<spec.name>/."""
+    train_cfg = spec.training
+    base_uri = f"gs://{train_cfg.gcs_bucket}/{train_cfg.gcs_prefix.strip('/')}/{spec.name}/"
+    rc, out, err = _run_gcloud(["storage", "ls", base_uri], timeout=60)
+    if rc != 0 or not out:
+        msg = f"No GCS runs found under {base_uri}: {err or 'empty'}"
+        raise FileNotFoundError(msg)
+
+    job_ids = sorted(
+        line.rstrip("/").rsplit("/", 1)[-1]
+        for line in out.splitlines()
+        if line.strip().endswith("/")
+    )
+    if not job_ids:
+        msg = f"No job directories found under {base_uri}"
+        raise FileNotFoundError(msg)
+    return job_ids[-1]
+
+
+def pull_training_outputs(
+    spec: FilterSpec,
+    *,
+    base_dir: Path | None = None,
+    job_id: str | None = None,
+    include_optimizer: bool = False,
+) -> PullResult:
+    """Download trained .safetensors weights and sample images from GCS into runs/<name>/outputs."""
+    root = base_dir if base_dir is not None else Path.cwd()
+    train_cfg = spec.training
+    resolved_job_id = job_id.strip() if job_id else find_latest_gcs_job_id(spec)
+    gcs_rel = f"{train_cfg.gcs_prefix.strip('/')}/{spec.name}/{resolved_job_id}/output"
+    gcs_output_uri = f"gs://{train_cfg.gcs_bucket}/{gcs_rel}"
+    local_output_dir = spec.run_dir(root) / "outputs" / resolved_job_id
+    local_output_dir.mkdir(parents=True, exist_ok=True)
+
+    rsync_args = ["storage", "rsync", "--recursive"]
+    if not include_optimizer:
+        rsync_args.extend(["--exclude", r".*optimizer\.pt$"])
+    rsync_args.extend([gcs_output_uri, str(local_output_dir)])
+
+    rc, _, err = _run_gcloud(rsync_args, timeout=600)
+    if rc != 0:
+        msg = f"Failed to pull outputs from {gcs_output_uri}: {err}"
+        raise RuntimeError(msg)
+
+    safetensors = sorted(local_output_dir.rglob("*.safetensors"))
+    samples = sorted(
+        p
+        for p in local_output_dir.rglob("*")
+        if p.is_file()
+        and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
+        and ".thumbs" not in p.parts
+    )
+    console_url = (
+        f"https://console.cloud.google.com/storage/browser/{train_cfg.gcs_bucket}/{gcs_rel}"
+    )
+    return PullResult(
+        job_id=resolved_job_id,
+        gcs_output_uri=gcs_output_uri,
+        local_output_dir=local_output_dir,
+        safetensors_files=safetensors,
+        sample_images=samples,
+        console_url=console_url,
+    )
+
+
 def run_training(
     spec: FilterSpec,
     *,
