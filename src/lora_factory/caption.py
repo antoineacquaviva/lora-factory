@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import threading
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -264,7 +266,7 @@ def run_captioning(
     project_id: str | None = None,
     captioner: CaptionerFn | None = None,
     export: bool = True,
-    max_workers: int = 8,
+    max_workers: int = 3,
 ) -> tuple[DatasetManifest, ExportReport | None]:
     """Execute Stage 2 (`caption`): differential Vertex AI tagging, anti-leak audit, and export."""
     root = base_dir if base_dir is not None else Path.cwd()
@@ -289,11 +291,46 @@ def run_captioning(
             msg = f"Missing crop file on disk for {crop.crop_id}: {crop.crop_path}"
             raise FileNotFoundError(msg)
 
+    cap_cfg = spec.captioning
+    cfg_sig = hashlib.sha1(
+        f"{cap_cfg.model}|{cap_cfg.vertex_location}|{spec.mode.value}|{spec.description}|"
+        f"{','.join(cap_cfg.forbidden_terms)}".encode()
+    ).hexdigest()[:12]
+    cache_path = run_dir / ".vertex_caption_cache.json"
+    cache_data: dict[str, list[str]] = {}
+    if captioner is None and cache_path.is_file():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cache_data = loaded
+        except json.JSONDecodeError:
+            cache_data = {}
+
+    cache_lock = threading.Lock()
+    total_crops = len(active_crops)
+    done_count = 0
+
     def _caption_one(crop: CropRecord) -> tuple[str, list[str]]:
+        nonlocal done_count
         assert crop.crop_path is not None
-        with Image.open(crop.crop_path) as opened:
+        crop_file = Path(crop.crop_path)
+        ckey = f"{crop.crop_id}|{crop_file.stat().st_size}|{cfg_sig}"
+        if captioner is None and ckey in cache_data:
+            with cache_lock:
+                done_count += 1
+            return crop.crop_id, list(cache_data[ckey])
+
+        with Image.open(crop_file) as opened:
             opened.load()
             model_tags = active_captioner(opened, crop, spec)
+
+        with cache_lock:
+            done_count += 1
+            if captioner is None:
+                cache_data[ckey] = list(model_tags)
+                cache_path.write_text(json.dumps(cache_data, indent=2), encoding="utf-8")
+                if done_count % 15 == 0 or done_count == total_crops:
+                    print(f"  [caption] {done_count}/{total_crops} crops tagged", flush=True)
         return crop.crop_id, model_tags
 
     raw_model_tags: dict[str, list[str]] = {}

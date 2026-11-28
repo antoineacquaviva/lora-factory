@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
 import subprocess
+import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -237,7 +239,7 @@ def run_extraction(
     base_dir: Path | None = None,
     project_id: str | None = None,
     detector: DetectorFn | None = None,
-    max_workers: int = 8,
+    max_workers: int = 3,
 ) -> DatasetManifest:
     """Execute Stage 1 (`extract`): Vertex AI box_2d detection + local Pillow bucketing."""
     root = base_dir if base_dir is not None else Path.cwd()
@@ -259,15 +261,67 @@ def run_extraction(
     blacklist_set = set(spec.audit.blacklist)
     ext_cfg = spec.extraction
 
-    # Pre-fetch Vertex AI detections concurrently while keeping deterministic image order
+    # Incremental disk cache so large runs are resumable and fast on parameter tweaks
+    prompt_sig = hashlib.sha1(
+        f"{ext_cfg.model}|{ext_cfg.vertex_location}|{build_extraction_prompt(spec)}".encode()
+    ).hexdigest()[:12]
+    cache_path = run_dir / ".vertex_extract_cache.json"
+    cache_data: dict[str, list[dict[str, object]]] = {}
+    if detector is None and cache_path.is_file():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cache_data = loaded
+        except json.JSONDecodeError:
+            cache_data = {}
+
+    cache_lock = threading.Lock()
     detections_by_path: dict[Path, list[CandidateBox]] = {}
     if ext_cfg.max_crops_per_image > 0:
+        total_imgs = len(image_paths)
+        done_count = 0
 
         def _detect_path(path: Path) -> tuple[Path, list[CandidateBox]]:
+            nonlocal done_count
+            stat = path.stat()
+            ckey = f"{path.name}|{stat.st_size}|{prompt_sig}"
+            if detector is None and ckey in cache_data:
+                cached = [
+                    CandidateBox(
+                        box_2d=BoundingBox2D.from_gemini_box(item["box_2d"]),  # type: ignore[arg-type]
+                        label=str(item.get("label", "")),
+                        confidence=float(item.get("confidence", 0.9)),
+                    )
+                    for item in cache_data[ckey]
+                ]
+                with cache_lock:
+                    done_count += 1
+                return path, cached
+
             with Image.open(path) as opened:
                 im = ImageOps.exif_transpose(opened)
                 im.load()
-            return path, active_detector(im, spec)
+            dets = active_detector(im, spec)
+            with cache_lock:
+                done_count += 1
+                if detector is None:
+                    cache_data[ckey] = [
+                        {
+                            "box_2d": [
+                                d.box_2d.ymin,
+                                d.box_2d.xmin,
+                                d.box_2d.ymax,
+                                d.box_2d.xmax,
+                            ],
+                            "label": d.label,
+                            "confidence": d.confidence,
+                        }
+                        for d in dets
+                    ]
+                    cache_path.write_text(json.dumps(cache_data, indent=2), encoding="utf-8")
+                    if done_count % 10 == 0 or done_count == total_imgs:
+                        print(f"  [extract] {done_count}/{total_imgs} images analyzed", flush=True)
+            return path, dets
 
         worker_count = max(1, min(max_workers, len(image_paths)))
         if worker_count == 1 or detector is not None:

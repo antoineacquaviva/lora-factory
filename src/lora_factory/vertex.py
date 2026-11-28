@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import random
 import subprocess
 import time
 from collections.abc import Callable
@@ -17,10 +18,11 @@ from PIL import Image, ImageOps
 def call_with_retry[T](
     fn: Callable[[], T],
     *,
-    max_attempts: int = 4,
-    base_delay_seconds: float = 1.5,
+    max_attempts: int = 8,
+    base_delay_seconds: float = 2.0,
+    max_delay_seconds: float = 60.0,
 ) -> T:
-    """Retry transient Vertex AI errors with exponential backoff."""
+    """Retry transient Vertex AI errors (including 429 RESOURCE_EXHAUSTED) with jittered backoff."""
     last_exc: Exception | None = None
     for attempt in range(1, max_attempts + 1):
         try:
@@ -29,7 +31,12 @@ def call_with_retry[T](
             last_exc = exc
             if attempt >= max_attempts:
                 break
-            time.sleep(base_delay_seconds * (2 ** (attempt - 1)))
+            err_str = str(exc)
+            is_rate_limit = "429" in err_str or "RESOURCE_EXHAUSTED" in err_str
+            base = max(base_delay_seconds, 4.0) if is_rate_limit else base_delay_seconds
+            delay = min(max_delay_seconds, base * (2 ** (attempt - 1)))
+            jitter = random.uniform(0.0, min(3.0, delay * 0.25))
+            time.sleep(delay + jitter)
     assert last_exc is not None
     raise last_exc
 
