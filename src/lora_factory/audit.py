@@ -272,6 +272,8 @@ def generate_audit_report(
     token_section_html = _render_token_stats_section(
         manifest, spec.captioning.leak_frequency_threshold
     )
+    flagged_leaks_n = sum(1 for s in manifest.token_stats if s.flagged_leak)
+    purged_leaks_n = sum(1 for s in manifest.token_stats if s.purged)
     target_full_pct = spec.extraction.full_image_ratio * 100.0
     esc_name = html.escape(spec.name)
 
@@ -409,6 +411,11 @@ def generate_audit_report(
   <div class="kpi">
     <div class="muted">Ecartes (IoU/Res)</div>
     <div class="val">{len(dropped_crops)}</div>
+  </div>
+  <div class="kpi">
+    <div class="muted">Fuites (purge / alerte)</div>
+    <div class="val">{purged_leaks_n} / {flagged_leaks_n}</div>
+    <div class="muted">Captiones : {len(manifest.captions)}</div>
   </div>
 </section>
 

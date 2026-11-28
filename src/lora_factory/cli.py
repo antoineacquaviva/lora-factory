@@ -11,6 +11,8 @@ from pydantic import ValidationError
 
 from lora_factory import __version__
 from lora_factory.audit import generate_audit_report
+from lora_factory.caption import run_captioning
+from lora_factory.dataset import export_dataset
 from lora_factory.extract import run_extraction
 from lora_factory.schemas import CropScale, load_spec
 
@@ -24,6 +26,13 @@ SpecArg = Annotated[Path, typer.Argument(help="Path to a YAML filter specificati
 ProjectOpt = Annotated[
     str | None,
     typer.Option("--project", help="Optional GCP project ID override (defaults to ADC)."),
+]
+ExportOpt = Annotated[
+    bool,
+    typer.Option(
+        "--export/--no-export",
+        help="Automatically export clean ai-toolkit dataset after captioning.",
+    ),
 ]
 
 
@@ -82,11 +91,62 @@ def extract(spec_path: SpecArg, project: ProjectOpt = None) -> None:
 
 
 @app.command()
-def caption(spec_path: SpecArg) -> None:
-    """Generate differential captions with statistical anti-leak audit (Jalon 2)."""
-    _ = _load_or_exit(spec_path)
-    typer.secho("`caption` sera implemente au Jalon 2.", fg=typer.colors.YELLOW, err=True)
-    raise typer.Exit(code=2)
+def caption(
+    spec_path: SpecArg,
+    project: ProjectOpt = None,
+    export: ExportOpt = True,
+) -> None:
+    """Generate differential captions with statistical anti-leak audit and dataset export."""
+    spec = _load_or_exit(spec_path)
+    start = time.perf_counter()
+    try:
+        manifest, export_report = run_captioning(spec, project_id=project, export=export)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        typer.secho(f"CAPTION FAILED: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    elapsed = time.perf_counter() - start
+    flagged = [s for s in manifest.token_stats if s.flagged_leak]
+    purged = [s for s in flagged if s.purged]
+
+    typer.secho(f"CAPTION COMPLETE: {spec.name} ({elapsed:.2f}s)", fg=typer.colors.GREEN)
+    typer.echo(f"  mode:          {spec.mode.value}")
+    typer.echo(f"  captioned:     {len(manifest.captions)} crop(s)")
+    thresh = spec.captioning.leak_frequency_threshold
+    typer.echo(f"  anti-leak:     {len(flagged)} flagged (> {thresh:.0%}), {len(purged)} purged")
+    if flagged:
+        top_leaks = ", ".join(f"{s.token} ({s.document_frequency:.0%})" for s in flagged[:8])
+        typer.echo(f"  leak tokens:   {top_leaks}")
+    if export_report is not None:
+        typer.echo(
+            f"  dataset:       {export_report.dataset_dir} "
+            f"({export_report.exported_count} pairs exported)"
+        )
+
+
+@app.command()
+def export(spec_path: SpecArg) -> None:
+    """Re-export clean ai-toolkit image+txt dataset after YAML blacklist edits."""
+    spec = _load_or_exit(spec_path)
+    start = time.perf_counter()
+    try:
+        report = export_dataset(spec)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        typer.secho(f"EXPORT FAILED: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    typer.secho(
+        f"EXPORT COMPLETE: {report.dataset_dir} ({elapsed_ms:.0f} ms)", fg=typer.colors.GREEN
+    )
+    typer.echo(
+        f"  pairs:         {report.exported_count} "
+        f"(full={report.full_shot_count}, detail={report.detail_crop_count})"
+    )
+    typer.echo(
+        f"  skipped:       blacklisted={report.skipped_blacklisted}, "
+        f"uncaptioned={report.skipped_uncaptioned}"
+    )
 
 
 @app.command()
