@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Project runtime artifacts & heavy media (never commit datasets or weights)
+runs/
+data/
+outputs/
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.zip
+*.tar.gz
+
+# Secrets & local env
+.env
+.env.*
+*.json.key
+credentials*.json
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

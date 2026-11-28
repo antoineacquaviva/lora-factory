@@ -1,0 +1,75 @@
+schema_version: "2.0"
+name: "linocut_botanical"
+mode: "style_filter"
+trigger_word: "lino_botanical_v2"
+description: "Exemple de filtre de style gravure linoleographique botanique (SDXL bf16 + Flux fp8)"
+
+raw_images_dir: "data/raw/linocut_botanical"
+work_dir: "runs"
+
+extraction:
+  # Note: gemini-2.5-flash a ete retire de Vertex AI le 2026-10-20;
+  # gemini-3.5-flash (GA, location=global) est verifie actif sur amazonia-sim.
+  model: "gemini-3.5-flash"
+  vertex_location: "global"
+  min_resolution: 512
+  iou_dedup_threshold: 0.65
+  max_crops_per_image: 4
+  keep_full_image: true
+  full_image_ratio: 0.35
+  bucket_ratios:
+    - "1:1"
+    - "4:3"
+    - "3:4"
+    - "3:2"
+    - "2:3"
+  neutral_background: false
+  neutral_background_color: "#FFFFFF"
+  focus_prompt: "Detect cohesive botanical subjects, foliage clusters, and focal print motifs."
+
+captioning:
+  model: "gemini-3.5-flash"
+  vertex_location: "global"
+  leak_frequency_threshold: 0.35
+  auto_purge_leaks: true
+  forbidden_terms:
+    - "linocut"
+    - "woodcut"
+    - "printmaking"
+    - "engraving"
+    - "monochrome"
+    - "ink"
+  required_scale_tags: true
+  max_tokens_per_caption: 35
+
+audit:
+  output_filename: "audit_report.html"
+  thumbnail_max_px: 512
+  blacklist: []
+
+training:
+  targets:
+    - "sdxl"
+    - "flux"
+  engine: "ai-toolkit"
+  provisioning_model: "SPOT"
+  machine_type: "g2-standard-8"
+  accelerator_type: "nvidia-l4"
+  accelerator_count: 1
+  max_run_duration_seconds: 7200
+  # Region retenue par scripts/check_gcp.py (3 zones g2-standard-8 + Spot L4 quota)
+  gcp_region: "europe-west4"
+  gcs_bucket: "amazonia-sim-runs"
+  gcs_prefix: "lora-factory"
+  artifact_registry_repo: "lora-factory"
+  steps: 1200
+  learning_rate: 0.0001
+  lora_rank: 16
+  lora_alpha: 16
+  sdxl_dtype: "bf16"
+  flux_dtype: "fp8"
+  sample_every: 250
+  sample_prompts:
+    - "lino_botanical_v2, a wild fern frond growing beside a mossy stone, full shot"
+    - "lino_botanical_v2, close-up of an owl perched on a pine branch, detail crop"
+  seed: 42
