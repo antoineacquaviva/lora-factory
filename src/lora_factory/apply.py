@@ -34,17 +34,25 @@ from lora_factory.train import (
 )
 from lora_factory.vertex import resolve_gcp_project
 
-DEFAULT_APPLY_STRENGTHS = (0.45, 0.60, 0.75)
+DEFAULT_IMG2IMG_STRENGTHS = (0.45, 0.60, 0.75)
+DEFAULT_CONTROLNET_SCALES = (0.45, 0.65, 0.85)
 DEFAULT_APPLY_DURATION_SECONDS = 3600
+CONTROLNET_CANNY_SDXL_MODEL = "diffusers/controlnet-canny-sdxl-1.0"
+ANTI_PHOTO_NEGATIVE_PROMPT = (
+    "photograph, photorealistic, photo, DSLR, camera, bokeh, depth of field, "
+    "hyperrealistic, 3d render, blurry, low quality, watermark, signature, text, deformed"
+)
+VALID_APPLY_MODES = ("controlnet_canny", "img2img")
 
 DescriberFn = Callable[[Image.Image, CropRecord, FilterSpec], list[str]]
 
 
 @dataclass(frozen=True)
 class ApplyPlan:
-    """Artifacts and status produced when preparing or launching a Cloud Batch img2img job."""
+    """Artifacts and status produced when preparing or launching a Cloud Batch stylization job."""
 
     job_id: str
+    mode: str
     project_id: str
     region: str
     image_uri: str
@@ -239,15 +247,17 @@ def run_apply(
     spec: FilterSpec,
     *,
     input_source: str | None = None,
+    mode: str = "controlnet_canny",
     base_dir: Path | None = None,
     project_id: str | None = None,
     lora_gcs_uri: str | None = None,
     train_job_id: str | None = None,
     checkpoint: str | None = None,
     strengths: list[float] | None = None,
-    lora_scale: float = 0.85,
+    lora_scale: float | None = None,
     num_inference_steps: int = 30,
-    guidance_scale: float = 6.5,
+    guidance_scale: float | None = None,
+    control_guidance_end: float = 0.85,
     prompt_override: str | None = None,
     auto_prompt: bool = True,
     dry_run: bool = False,
@@ -255,11 +265,26 @@ def run_apply(
     image_tag: str = "latest",
     describer: DescriberFn | None = None,
 ) -> ApplyPlan:
-    """Prepare and launch a Cloud Batch L4 Spot SDXL img2img stylization job."""
+    """Prepare and launch a Cloud Batch L4 Spot SDXL stylization job (ControlNet or img2img)."""
+    if mode not in VALID_APPLY_MODES:
+        msg = f"Invalid apply mode '{mode}'. Choose from: {', '.join(VALID_APPLY_MODES)}"
+        raise ValueError(msg)
+
     root = base_dir if base_dir is not None else Path.cwd()
     run_dir = spec.run_dir(root)
     train_cfg = spec.training
-    active_strengths = list(strengths) if strengths else list(DEFAULT_APPLY_STRENGTHS)
+    default_levels = (
+        DEFAULT_CONTROLNET_SCALES if mode == "controlnet_canny" else DEFAULT_IMG2IMG_STRENGTHS
+    )
+    active_strengths = list(strengths) if strengths else list(default_levels)
+    effective_lora_scale = (
+        lora_scale if lora_scale is not None else (1.1 if mode == "controlnet_canny" else 0.85)
+    )
+    effective_guidance = (
+        guidance_scale
+        if guidance_scale is not None
+        else (7.0 if mode == "controlnet_canny" else 6.5)
+    )
 
     resolved_project = (
         project_id if project_id else ("dry-run-project" if dry_run else resolve_gcp_project())
@@ -331,6 +356,9 @@ def run_apply(
         else:
             prompt_text = f"{spec.trigger_word}, full shot"
 
+        if mode == "controlnet_canny":
+            prompt_text = f"{prompt_text}, painted folk artwork, bold stylized illustration"
+
         config_items.append(
             {
                 "filename": img_path.name,
@@ -346,14 +374,18 @@ def run_apply(
 
     apply_cfg = {
         "spec_name": spec.name,
+        "mode": mode,
         "trigger_word": spec.trigger_word,
         "base_model": SDXL_BASE_MODEL,
+        "controlnet_model": CONTROLNET_CANNY_SDXL_MODEL,
+        "control_guidance_end": control_guidance_end,
         "lora_mount_path": lora_mount_path,
         "output_mount_dir": f"{mount_base}/outputs",
-        "lora_scale": lora_scale,
+        "lora_scale": effective_lora_scale,
         "strengths": active_strengths,
         "num_inference_steps": num_inference_steps,
-        "guidance_scale": guidance_scale,
+        "guidance_scale": effective_guidance,
+        "negative_prompt": ANTI_PHOTO_NEGATIVE_PROMPT,
         "seed": train_cfg.seed,
         "items": config_items,
     }
@@ -385,6 +417,7 @@ def run_apply(
     if dry_run:
         return ApplyPlan(
             job_id=job_id,
+            mode=mode,
             project_id=resolved_project,
             region=train_cfg.gcp_region,
             image_uri=image_uri,
@@ -394,7 +427,7 @@ def run_apply(
             console_output_url=console_output_url,
             input_count=len(input_images),
             strengths=active_strengths,
-            lora_scale=lora_scale,
+            lora_scale=effective_lora_scale,
             batch_job_path=batch_job_path,
             synced_to_gcs=synced,
             submitted=False,
@@ -406,6 +439,7 @@ def run_apply(
     if not quota_ok:
         return ApplyPlan(
             job_id=job_id,
+            mode=mode,
             project_id=resolved_project,
             region=train_cfg.gcp_region,
             image_uri=image_uri,
@@ -415,7 +449,7 @@ def run_apply(
             console_output_url=console_output_url,
             input_count=len(input_images),
             strengths=active_strengths,
-            lora_scale=lora_scale,
+            lora_scale=effective_lora_scale,
             batch_job_path=batch_job_path,
             synced_to_gcs=synced,
             submitted=False,
@@ -431,6 +465,7 @@ def run_apply(
     )
     return ApplyPlan(
         job_id=job_id,
+        mode=mode,
         project_id=resolved_project,
         region=train_cfg.gcp_region,
         image_uri=image_uri,
@@ -440,7 +475,7 @@ def run_apply(
         console_output_url=console_output_url,
         input_count=len(input_images),
         strengths=active_strengths,
-        lora_scale=lora_scale,
+        lora_scale=effective_lora_scale,
         batch_job_path=batch_job_path,
         synced_to_gcs=synced,
         submitted=True,

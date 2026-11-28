@@ -1,10 +1,12 @@
-"""Self-contained Cloud Batch GPU worker script for SDXL img2img LoRA stylization.
+"""Self-contained Cloud Batch GPU worker script for SDXL LoRA stylization.
 
-Executed inside the existing `ai-toolkit-worker:latest` container via GCS Fuse:
-    python /mnt/disks/gcs/.../worker_apply.py /mnt/disks/gcs/.../apply_config.json
+Supports two stylization engines inside the existing `ai-toolkit-worker:latest` image:
+- `controlnet_canny`: SDXL txt2img + ControlNet Canny (paints 100% from scratch following
+  cleaned photo contours, eliminating DSLR photorealism for true artistic style filters).
+- `img2img`: classic SDXL img2img refinement preserving pixel colors/lighting.
 
-Pure helpers (`compute_sdxl_dimensions`, `render_comparison_gallery`) avoid top-level
-torch/diffusers imports so CPU unit tests and verify_gate.py stay fast and offline.
+Pure helpers (`compute_sdxl_dimensions`, `extract_canny_image`, `render_comparison_gallery`)
+avoid top-level torch/diffusers imports so CPU unit tests stay fast and offline.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 
 
 def compute_sdxl_dimensions(
@@ -44,6 +46,31 @@ def compute_sdxl_dimensions(
     return _snap(raw_w), _snap(raw_h)
 
 
+def extract_canny_image(
+    image: Image.Image,
+    low_threshold: int = 80,
+    high_threshold: int = 180,
+) -> Image.Image:
+    """Extract clean structural Canny edges (pre-blurred to suppress noisy DSLR micro-texture)."""
+    rgb = image.convert("RGB")
+    try:
+        import cv2  # type: ignore[import-not-found]
+        import numpy as np  # type: ignore[import-not-found]
+
+        gray = cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2GRAY)
+        # Mild blur removes realistic fur/bokeh noise while keeping subject silhouette & features
+        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+        edges = cv2.Canny(blurred, low_threshold, high_threshold)
+        edges_rgb = cv2.cvtColor(edges, cv2.COLOR_GRAY2RGB)
+        return Image.fromarray(edges_rgb)
+    except ImportError:
+        gray_pil = rgb.convert("L").filter(ImageFilter.GaussianBlur(radius=1.2))
+        edges_pil = gray_pil.filter(ImageFilter.FIND_EDGES).point(
+            lambda p: 255 if p >= low_threshold // 3 else 0
+        )
+        return edges_pil.convert("RGB")
+
+
 def _thumb_data_uri(img_path: Path, max_px: int = 440) -> str:
     if not img_path.is_file():
         return ""
@@ -63,6 +90,7 @@ def render_comparison_gallery(
     """Render a standalone serverless HTML before/after stylization gallery."""
     strengths: list[float] = list(meta.get("strengths", []))
     spec_name = html.escape(str(meta.get("spec_name", "lora")))
+    mode_name = html.escape(str(meta.get("mode", "img2img")))
     trigger_word = html.escape(str(meta.get("trigger_word", "")))
     lora_name = html.escape(str(meta.get("lora_filename", "")))
     lora_scale = meta.get("lora_scale", 0.85)
@@ -80,14 +108,25 @@ def render_comparison_gallery(
             f'<div class="cell-sub">{rec["width"]}x{rec["height"]}</div>'
             "</div>"
         ]
+        if rec.get("canny_path"):
+            canny_uri = _thumb_data_uri(Path(rec["canny_path"]))
+            cells.append(
+                '<div class="cell">'
+                '<div class="cell-label">Contours Canny</div>'
+                f'<img src="{canny_uri}" alt="Canny {orig_name}" loading="lazy" />'
+                '<div class="cell-sub">Structure extraite</div>'
+                "</div>"
+            )
+
         for variant in rec["variants"]:
             st = float(variant["strength"])
+            label = html.escape(str(variant.get("label") or f"Intensite {st:.2f}"))
             out_path = Path(variant["output_path"])
             out_uri = _thumb_data_uri(out_path)
             rel_name = html.escape(out_path.name)
             cells.append(
                 '<div class="cell">'
-                f'<div class="cell-label">Intensite {st:.2f}</div>'
+                f'<div class="cell-label">{label}</div>'
                 f'<img src="{out_uri}" alt="{rel_name}" loading="lazy" />'
                 f'<div class="cell-sub"><code>{rel_name}</code></div>'
                 "</div>"
@@ -130,7 +169,7 @@ def render_comparison_gallery(
   }}
   .prompt-pill {{ color: var(--muted); font-size: 0.85rem; }}
   .grid {{
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px;
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px;
   }}
   .cell {{
     background: var(--card); border: 1px solid var(--border); border-radius: 8px;
@@ -144,9 +183,10 @@ def render_comparison_gallery(
 <body>
   <h1>Filtre LoRA — <code>{spec_name}</code> (Avant / Apres)</h1>
   <div class="muted">
+    Mode : <code>{mode_name}</code> |
     LoRA : <code>{lora_name}</code> (poids {lora_scale}) |
     Trigger : <code>{trigger_word}</code> |
-    Intensites : {strength_str} |
+    Niveaux : {strength_str} |
     Images traitees : {len(records)}
   </div>
   {"".join(rows_html)}
@@ -157,13 +197,27 @@ def render_comparison_gallery(
     return output_html
 
 
+def _controlnet_label(scale: float) -> str:
+    if scale <= 0.50:
+        return f"Style libre (CN {scale:.2f})"
+    if scale <= 0.72:
+        return f"Equilibre (CN {scale:.2f})"
+    return f"Contours fideles (CN {scale:.2f})"
+
+
 def run_gpu_apply(config_path: Path) -> int:
-    """Execute SDXL img2img LoRA stylization inside the Cloud Batch GPU container."""
+    """Execute SDXL stylization inside the Cloud Batch GPU container."""
     import torch
-    from diffusers import EulerDiscreteScheduler, StableDiffusionXLImg2ImgPipeline
+    from diffusers import (
+        ControlNetModel,
+        EulerDiscreteScheduler,
+        StableDiffusionXLControlNetPipeline,
+        StableDiffusionXLImg2ImgPipeline,
+    )
 
     cfg = json.loads(config_path.read_text(encoding="utf-8"))
-    print("=== lora-factory v2 Cloud Batch img2img Stylizer ===")
+    mode = str(cfg.get("mode", "controlnet_canny"))
+    print(f"=== lora-factory v2 Cloud Batch Stylizer (mode={mode}) ===")
     print(f"PyTorch:        {torch.__version__}")
     print(f"CUDA available: {torch.cuda.is_available()}")
     if not torch.cuda.is_available():
@@ -183,29 +237,51 @@ def run_gpu_apply(config_path: Path) -> int:
 
     output_dir = Path(cfg["output_mount_dir"])
     originals_dir = output_dir / "originals"
+    edges_dir = output_dir / "edges"
     output_dir.mkdir(parents=True, exist_ok=True)
     originals_dir.mkdir(parents=True, exist_ok=True)
+    if mode == "controlnet_canny":
+        edges_dir.mkdir(parents=True, exist_ok=True)
 
     base_model = cfg.get("base_model", "stabilityai/stable-diffusion-xl-base-1.0")
-    lora_scale = float(cfg.get("lora_scale", 0.85))
+    controlnet_model_id = cfg.get("controlnet_model", "diffusers/controlnet-canny-sdxl-1.0")
+    control_guidance_end = float(cfg.get("control_guidance_end", 0.85))
+    lora_scale = float(cfg.get("lora_scale", 1.1 if mode == "controlnet_canny" else 0.85))
     num_steps = int(cfg.get("num_inference_steps", 30))
-    guidance = float(cfg.get("guidance_scale", 6.5))
+    guidance = float(cfg.get("guidance_scale", 7.0 if mode == "controlnet_canny" else 6.5))
     neg_prompt = str(
         cfg.get(
             "negative_prompt",
-            "blurry, low quality, watermark, signature, jpeg artifacts, deformed",
+            "photograph, photorealistic, photo, DSLR, camera, bokeh, depth of field, "
+            "hyperrealistic, 3d render, blurry, low quality, watermark, signature, text, deformed",
         )
     )
     seed = int(cfg.get("seed", 42))
-    strengths = [float(s) for s in cfg.get("strengths", [0.45, 0.60, 0.75])]
+    strengths = [float(s) for s in cfg.get("strengths", [0.45, 0.65, 0.85])]
 
     t0 = time.perf_counter()
-    print(f"Loading SDXL base model: {base_model} (bf16)...")
-    pipe = StableDiffusionXLImg2ImgPipeline.from_pretrained(
-        base_model,
-        torch_dtype=torch.bfloat16,
-        use_safetensors=True,
-    )
+    if mode == "controlnet_canny":
+        print(f"Loading ControlNet Canny: {controlnet_model_id} (bf16)...")
+        controlnet = ControlNetModel.from_pretrained(
+            controlnet_model_id,
+            torch_dtype=torch.bfloat16,
+            use_safetensors=True,
+        )
+        print(f"Loading SDXL ControlNet pipeline: {base_model} (bf16)...")
+        pipe = StableDiffusionXLControlNetPipeline.from_pretrained(
+            base_model,
+            controlnet=controlnet,
+            torch_dtype=torch.bfloat16,
+            use_safetensors=True,
+        )
+    else:
+        print(f"Loading SDXL img2img pipeline: {base_model} (bf16)...")
+        pipe = StableDiffusionXLImg2ImgPipeline.from_pretrained(
+            base_model,
+            torch_dtype=torch.bfloat16,
+            use_safetensors=True,
+        )
+
     pipe.scheduler = EulerDiscreteScheduler.from_config(pipe.scheduler.config)
     pipe.to("cuda")
 
@@ -228,34 +304,61 @@ def run_gpu_apply(config_path: Path) -> int:
         with Image.open(src_path) as opened:
             orig_rgb = ImageOps.exif_transpose(opened).convert("RGB")
         target_w, target_h = compute_sdxl_dimensions(*orig_rgb.size)
-        init_img = orig_rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        resized = orig_rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
 
         orig_copy = originals_dir / src_path.name
         shutil.copy2(src_path, orig_copy)
 
+        canny_img: Image.Image | None = None
+        canny_path: Path | None = None
+        if mode == "controlnet_canny":
+            canny_img = extract_canny_image(resized)
+            canny_path = edges_dir / f"{src_path.stem}__canny.png"
+            canny_img.save(canny_path, format="PNG")
+
         print(f"[{idx}/{len(items)}] {src_path.name} ({target_w}x{target_h}) | prompt={prompt!r}")
         variants: list[dict[str, Any]] = []
-        for strength in strengths:
+        for level in strengths:
             gen = torch.Generator(device="cuda").manual_seed(seed)
-            out_img = pipe(
-                prompt=prompt,
-                negative_prompt=neg_prompt,
-                image=init_img,
-                strength=strength,
-                num_inference_steps=num_steps,
-                guidance_scale=guidance,
-                generator=gen,
-            ).images[0]
-            st_tag = f"s{int(round(strength * 100)):03d}"
-            out_file = output_dir / f"{src_path.stem}__{st_tag}.png"
+            if mode == "controlnet_canny":
+                assert canny_img is not None
+                out_img = pipe(
+                    prompt=prompt,
+                    negative_prompt=neg_prompt,
+                    image=canny_img,
+                    width=target_w,
+                    height=target_h,
+                    controlnet_conditioning_scale=level,
+                    control_guidance_end=control_guidance_end,
+                    num_inference_steps=num_steps,
+                    guidance_scale=guidance,
+                    generator=gen,
+                ).images[0]
+                tag = f"cn{int(round(level * 100)):03d}"
+                label = _controlnet_label(level)
+            else:
+                out_img = pipe(
+                    prompt=prompt,
+                    negative_prompt=neg_prompt,
+                    image=resized,
+                    strength=level,
+                    num_inference_steps=num_steps,
+                    guidance_scale=guidance,
+                    generator=gen,
+                ).images[0]
+                tag = f"s{int(round(level * 100)):03d}"
+                label = f"Intensite {level:.2f}"
+
+            out_file = output_dir / f"{src_path.stem}__{tag}.png"
             out_img.save(out_file, format="PNG")
             print(f"    -> saved {out_file.name}")
-            variants.append({"strength": strength, "output_path": str(out_file)})
+            variants.append({"strength": level, "label": label, "output_path": str(out_file)})
 
         records.append(
             {
                 "source_filename": src_path.name,
                 "original_copy_path": str(orig_copy),
+                "canny_path": str(canny_path) if canny_path is not None else None,
                 "width": target_w,
                 "height": target_h,
                 "prompt": prompt,
@@ -265,6 +368,7 @@ def run_gpu_apply(config_path: Path) -> int:
 
     meta = {
         "spec_name": cfg["spec_name"],
+        "mode": mode,
         "trigger_word": cfg["trigger_word"],
         "lora_filename": lora_path.name,
         "lora_scale": lora_scale,
@@ -278,7 +382,7 @@ def run_gpu_apply(config_path: Path) -> int:
         json.dumps({"meta": meta, "records": records}, indent=2),
         encoding="utf-8",
     )
-    print(f"DONE: {len(records)} image(s) stylized -> {gallery_path}")
+    print(f"DONE: {len(records)} image(s) stylized ({mode}) -> {gallery_path}")
     return 0
 
 

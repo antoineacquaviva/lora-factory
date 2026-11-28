@@ -312,25 +312,34 @@ def apply(
             "(defaults to gs://<bucket>/<prefix>/<name>/to_stylize).",
         ),
     ] = None,
-    strengths: Annotated[
+    mode: Annotated[
         str,
         typer.Option(
-            "--strengths",
-            help="Comma-separated img2img denoising strengths (e.g. '0.45,0.60,0.75').",
+            "--mode",
+            help=(
+                "Stylization mode: 'controlnet_canny' (recommended artistic transfer) or 'img2img'."
+            ),
         ),
-    ] = "0.45,0.60,0.75",
+    ] = "controlnet_canny",
+    strengths: Annotated[
+        str | None,
+        typer.Option(
+            "--strengths",
+            help="Comma-separated ControlNet scales (default 0.45,0.65,0.85) or img2img strengths.",
+        ),
+    ] = None,
     lora_scale: Annotated[
-        float,
-        typer.Option("--lora-scale", help="LoRA adapter weight (typically 0.65 to 1.0)."),
-    ] = 0.85,
+        float | None,
+        typer.Option("--lora-scale", help="LoRA weight (default 1.1 ControlNet / 0.85 img2img)."),
+    ] = None,
     steps: Annotated[
         int,
         typer.Option("--steps", help="Number of SDXL denoising steps."),
     ] = 30,
     guidance: Annotated[
-        float,
-        typer.Option("--guidance", help="Classifier-free guidance scale."),
-    ] = 6.5,
+        float | None,
+        typer.Option("--guidance", help="CFG scale (default 7.0 ControlNet / 6.5 img2img)."),
+    ] = None,
     prompt: Annotated[
         str | None,
         typer.Option("--prompt", help="Optional manual prompt override for all images."),
@@ -355,13 +364,14 @@ def apply(
     sync: SyncOpt = True,
     tag: TagOpt = "latest",
 ) -> None:
-    """Apply a trained SDXL LoRA filter (img2img) on images via Cloud Batch L4 Spot."""
+    """Apply a trained SDXL LoRA filter (ControlNet Canny or img2img) via Cloud Batch L4 Spot."""
     spec = _load_or_exit(spec_path)
     try:
-        parsed_strengths = parse_strengths(strengths)
+        parsed_strengths = parse_strengths(strengths) if strengths else None
         plan = run_apply(
             spec,
             input_source=input_dir,
+            mode=mode,
             project_id=project,
             lora_gcs_uri=lora_uri,
             checkpoint=checkpoint,
@@ -383,8 +393,8 @@ def apply(
         "SUBMITTED" if plan.submitted else ("DRY-RUN READY" if dry_run else "BLOCKED (GPU QUOTA)")
     )
     color = typer.colors.GREEN if plan.submitted or dry_run else typer.colors.YELLOW
-    typer.secho(f"APPLY {status_label}: {plan.job_id}", fg=color)
-    typer.echo(f"  images:        {plan.input_count} input(s) x strengths={plan.strengths}")
+    typer.secho(f"APPLY {status_label}: {plan.job_id} ({plan.mode})", fg=color)
+    typer.echo(f"  images:        {plan.input_count} input(s) x levels={plan.strengths}")
     typer.echo(f"  lora:          {plan.lora_gcs_uri} (scale={plan.lora_scale})")
     typer.echo(f"  region / gpu:  {plan.region} | g2-standard-8 (1x nvidia-l4, SPOT)")
     typer.echo(f"  gcs outputs:   {plan.gcs_output_uri}")

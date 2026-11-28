@@ -19,7 +19,11 @@ from lora_factory.apply import (
 from lora_factory.cli import app
 from lora_factory.schemas import CropRecord, FilterSpec
 from lora_factory.train import GCS_MOUNT_ROOT, find_latest_gcs_job_id, worker_image_uri
-from lora_factory.worker_apply import compute_sdxl_dimensions, render_comparison_gallery
+from lora_factory.worker_apply import (
+    compute_sdxl_dimensions,
+    extract_canny_image,
+    render_comparison_gallery,
+)
 
 
 def _spec(tmp_path: Path) -> FilterSpec:
@@ -123,21 +127,31 @@ def test_render_comparison_gallery_and_dry_run_apply_cli(tmp_path: Path) -> None
     plan = run_apply(
         spec,
         input_source=str(in_dir),
+        mode="controlnet_canny",
         base_dir=tmp_path,
         strengths=[0.45, 0.70],
-        lora_scale=0.9,
+        lora_scale=1.1,
         dry_run=True,
         sync_gcs=False,
         describer=_fake_describer,
     )
+    assert plan.mode == "controlnet_canny"
     assert plan.input_count == 1
     assert plan.strengths == [0.45, 0.7]
+    assert plan.lora_scale == 1.1
     assert plan.batch_job_path.is_file()
 
     cfg = json.loads((plan.batch_job_path.parent / "apply_config.json").read_text("utf-8"))
     # Forbidden term "tribal painting" must be stripped while subject tags remain
-    assert cfg["items"][0]["prompt"] == "amz_v2, green circle, blue sky, full shot"
+    assert cfg["mode"] == "controlnet_canny"
+    assert "photograph" in cfg["negative_prompt"]
+    assert cfg["items"][0]["prompt"].startswith("amz_v2, green circle, blue sky, full shot")
     assert (plan.batch_job_path.parent / "worker_apply.py").is_file()
+
+    canny_img = extract_canny_image(img)
+    assert canny_img.size == img.size
+    canny_file = tmp_path / "my_photo__canny.png"
+    canny_img.save(canny_file)
 
     # Render standalone HTML gallery offline
     gallery = render_comparison_gallery(
@@ -145,24 +159,33 @@ def test_render_comparison_gallery_and_dry_run_apply_cli(tmp_path: Path) -> None
             {
                 "source_filename": "my_photo.jpg",
                 "original_copy_path": str(img_file),
+                "canny_path": str(canny_file),
                 "width": 1152,
                 "height": 896,
                 "prompt": cfg["items"][0]["prompt"],
-                "variants": [{"strength": 0.45, "output_path": str(img_file)}],
+                "variants": [
+                    {
+                        "strength": 0.45,
+                        "label": "Style libre (CN 0.45)",
+                        "output_path": str(img_file),
+                    }
+                ],
             }
         ],
         tmp_path / "gallery.html",
         {
             "spec_name": "amazonia_test",
+            "mode": "controlnet_canny",
             "trigger_word": "amz_v2",
             "lora_filename": "amazonia_test_sdxl.safetensors",
-            "lora_scale": 0.9,
+            "lora_scale": 1.1,
             "strengths": [0.45],
         },
     )
     html_text = gallery.read_text(encoding="utf-8")
     assert "my_photo.jpg" in html_text
-    assert "Intensite 0.45" in html_text
+    assert "Contours Canny" in html_text
+    assert "Style libre (CN 0.45)" in html_text
     assert "data:image/jpeg;base64," in html_text
 
     # CLI smoke test
