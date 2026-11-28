@@ -97,7 +97,9 @@ def test_batch_job_spec_enforces_finops_spot_l4_and_gcs_fuse(tmp_path: Path) -> 
     batch = build_batch_job_spec(
         spec,
         image_uri=img_uri,
-        config_mount_paths=["/mnt/gcs/lora-factory/linocut_gpu/job/configs/ai_toolkit_sdxl.yaml"],
+        config_mount_paths=[
+            f"{GCS_MOUNT_ROOT}/lora-factory/linocut_gpu/job/configs/ai_toolkit_sdxl.yaml"
+        ],
     )
 
     inst = batch["allocationPolicy"]["instances"][0]
@@ -111,7 +113,10 @@ def test_batch_job_spec_enforces_finops_spot_l4_and_gcs_fuse(tmp_path: Path) -> 
     assert task_spec["volumes"] == [
         {"gcs": {"remotePath": "amazonia-sim-runs"}, "mountPath": GCS_MOUNT_ROOT}
     ]
-    assert task_spec["runnables"][0]["container"]["imageUri"] == img_uri
+    container = task_spec["runnables"][0]["container"]
+    assert container["imageUri"] == img_uri
+    assert container["entrypoint"] == "python"
+    assert container["commands"][0] == "/app/entrypoint.py"
 
     # Circuit breaker rejects > 14400s
     with pytest.raises(ValueError, match="maxRunDuration"):

@@ -44,10 +44,11 @@ RUN git clone https://github.com/ostris/ai-toolkit.git /app/ai-toolkit \
 
 WORKDIR /app/ai-toolkit
 
-# Install headless training requirements (drop video-only torchcodec & web UI servers)
-RUN grep -vE '^(torchcodec|gradio|fastapi|uvicorn|av==|librosa==|mutagen==)' requirements_base.txt > requirements_headless.txt \
+# Install headless training requirements (keep av/librosa/mutagen imported by config_modules,
+# drop video-only torchcodec & web UI servers)
+RUN grep -vE '^(torchcodec|gradio|fastapi|uvicorn)' requirements_base.txt > requirements_headless.txt \
     && python -m pip install --break-system-packages -r requirements_headless.txt scipy==1.12.0 \
-    && python -c "import torch, diffusers, transformers, peft, safetensors, bitsandbytes, optimum.quanto, toolkit.job; print('ai-toolkit worker build OK:', torch.__version__, diffusers.__version__)"
+    && python -c "import torch, diffusers, transformers, peft, safetensors, bitsandbytes, optimum.quanto; from jobs import ExtensionJob; from extensions_built_in.sd_trainer.SDTrainer import SDTrainer; print('ai-toolkit worker build OK:', torch.__version__, diffusers.__version__, ExtensionJob.__name__, SDTrainer.__name__)"
 
 COPY entrypoint.py /app/entrypoint.py
 RUN chmod +x /app/entrypoint.py

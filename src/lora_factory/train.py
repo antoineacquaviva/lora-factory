@@ -19,7 +19,8 @@ from lora_factory.vertex import resolve_gcp_project
 
 DEFAULT_AI_TOOLKIT_COMMIT = "89680b0e84a6aa0540d44b93025056b128369e54"
 WORKER_IMAGE_NAME = "ai-toolkit-worker"
-GCS_MOUNT_ROOT = "/mnt/gcs"
+# Container-Optimized OS (Cloud Batch default) mounts writable volumes under /mnt/disks/
+GCS_MOUNT_ROOT = "/mnt/disks/gcs"
 MAX_HARD_DURATION_SECONDS = 14400
 SMOKE_TEST_STEPS = 50
 SMOKE_TEST_MAX_DURATION_SECONDS = 1800
@@ -108,7 +109,7 @@ def build_ai_toolkit_config(
             "ema_config": {"use_ema": True, "ema_decay": 0.99},
         }
         sample_block: dict[str, Any] = {
-            "sampler": "ddpm",
+            "sampler": "euler",
             "sample_every": effective_sample_every,
             "width": 1024,
             "height": 1024,
@@ -257,7 +258,8 @@ def build_batch_job_spec(
                         {
                             "container": {
                                 "imageUri": image_uri,
-                                "commands": config_mount_paths,
+                                "entrypoint": "python",
+                                "commands": ["/app/entrypoint.py", *config_mount_paths],
                             },
                             "environment": {
                                 "variables": env_vars,
@@ -273,8 +275,8 @@ def build_batch_job_spec(
                         }
                     ],
                     "computeResource": {
-                        "cpuMilli": 8000,
-                        "memoryMib": 30720,
+                        "cpuMilli": 6000,
+                        "memoryMib": 28672,
                     },
                     "maxRunDuration": f"{duration}s",
                     "maxRetryCount": 0,

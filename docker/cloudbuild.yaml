@@ -3,8 +3,16 @@
 #   gcloud builds submit docker/ --config docker/cloudbuild.yaml --substitutions=_IMAGE_URI=...
 steps:
   - name: "gcr.io/cloud-builders/docker"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - "docker pull ${_IMAGE_URI} || true"
+
+  - name: "gcr.io/cloud-builders/docker"
     args:
       - "build"
+      - "--cache-from"
+      - "${_IMAGE_URI}"
       - "--file"
       - "Dockerfile"
       - "--tag"

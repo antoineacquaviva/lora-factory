@@ -9,7 +9,7 @@ Feuille de route vivante et journal des décisions techniques du dépôt `lora-f
 | **Jalon 0** | Socle `uv`, Git `main`, Gouvernance `.agents/`, Contrats Pydantic v2 & Audit GCP/Quotas | **TERMINE** | VERT |
 | **Jalon 1** | Extraction multi-échelle Vertex AI (`box_2d`) + Bucketing Pillow + Planche `audit_report.html` + `blacklist` | **TERMINE** | VERT |
 | **Jalon 2** | Smart Tagging différentiel (`style_filter` / `concept_pack`) + Anti-fuite statistique + Export dataset | **TERMINE** | VERT |
-| **Jalon 3** | Cloud Build `ostris/ai-toolkit` (Artifact Registry) + Cloud Batch L4 Spot + GCS Fuse + Smoke test 50 steps | **PRET (ATTENTE QUOTA `GPUS_ALL_REGIONS`)** | VERT |
+| **Jalon 3** | Cloud Build `ostris/ai-toolkit` (Artifact Registry) + Cloud Batch L4 Spot + GCS Fuse + Smoke test 50 steps | **TERMINE** | VERT |
 
 ---
 
@@ -42,7 +42,7 @@ Feuille de route vivante et journal des décisions techniques du dépôt `lora-f
 | `europe-west1` (Belgique) | `0 / 1` (1 libre) | `0 / 1` | `0 / 200` | 2 zones (`b`, `c`) | Secours |
 | `europe-west9` (Paris) | `0 / 1` (1 libre) | `0 / 1` | `1 / 100` | **0 zone** (`g2-standard-8` absent) | Disqualifiée pour L4 |
 
-> **Alerte quota globale identifiée pour le Jalon 3** : le quota projet global **`GPUS_ALL_REGIONS`** est actuellement à **`0 / 0`**. Même si `PREEMPTIBLE_NVIDIA_L4_GPUS = 1` dans `europe-west4`, GCP bloque tout démarrage de VM GPU tant que `GPUS_ALL_REGIONS == 0`. Action à effectuer dans GCP Console (**IAM & Admin > Quotas**) avant le smoke test GPU du Jalon 3 : demander l'augmentation de `GPUS_ALL_REGIONS` de `0` à `1` (ou `4`).
+> **Mise à jour quota global (2026-11-28 08:17 UTC)** : `GPUS_ALL_REGIONS` est désormais à **`1`** (`0 / 1` libre) sur `amazonia-sim`, validé par `scripts/check_gcp.py` et par le smoke test GPU Cloud Batch L4 Spot ci-dessous.
 
 ---
 
@@ -67,3 +67,12 @@ Feuille de route vivante et journal des décisions techniques du dépôt `lora-f
   - Image construite et poussée avec succès en 751,5 s (build `5a17c20e-8c3a-41fe-8e7a-c554851a0742`) vers Artifact Registry co-localisé en `europe-west4` : `europe-west4-docker.pkg.dev/amazonia-sim/lora-factory/ai-toolkit-worker:latest` (`sha256:6aa60e1cb1d39f59a2b24db3e9648c79bcc61a05f0d84a6d48f1e4047a5d0a92`).
   - `src/lora_factory/train.py` + commandes `lora-factory build-worker` et `lora-factory train` génèrent des configs `ai-toolkit` déterministes pour **SDXL 1.0 (`bf16`, `is_xl: true`, `ddpm`)** et **Flux.1 [dev] (`fp8` via `quantize: true` + `qtype: qfloat8`, `flowmatch`, `train_text_encoder: false`)**, synchronisent dataset + configs via `gcloud storage rsync` (zéro `.zip`, zéro SSH), montent le bucket via **GCS Fuse** (`/mnt/gcs`), et imposent par assertions dures `g2-standard-8` + `1x nvidia-l4` + `SPOT` + `installGpuDrivers: true` + `maxRunDuration <= 14400s` + mode `--smoke-test` (50 steps, `maxRunDuration <= 1800s`).
   - Smoke test live GCS `rsync` + contrôle pré-vol quota vérifié (objets dataset + YAML + `batch_job.json` uploadés et vérifiés dans `gs://amazonia-sim-runs`, puis nettoyés). Seul le lancement effectif du job Cloud Batch GPU 50 steps reste en attente de l'augmentation du quota projet `GPUS_ALL_REGIONS` de `0` à `>= 1`.
+- **2026-11-28 (Jalon 3 — Décision #8 : Validation live Cloud Batch L4 Spot 50 steps & durcissements COS)** :
+  - 3 invariants production découverts et corrigés en conditions réelles sur `batch-cos-stable` (COS 121, driver NVIDIA `580.196.07` / CUDA `13.0`) :
+    1. Montage **GCS Fuse** déplacé de `/mnt/gcs` vers **`/mnt/disks/gcs`** (seul préfixe inscriptible sous COS, `/mnt` étant en lecture seule).
+    2. Déclaration explicite de `container.entrypoint: "python"` et `commands: ["/app/entrypoint.py", ...]` (Cloud Batch contourne l'`ENTRYPOINT` Dockerfile si `entrypoint` est omis).
+    3. Conservation de `av`/`librosa`/`mutagen` requis à l'import par `toolkit/config_modules.py` + auto-test build-time sur `ExtensionJob` et `SDTrainer` + cache `--cache-from` dans `docker/cloudbuild.yaml` -> nouvelle image validée `europe-west4-docker.pkg.dev/amazonia-sim/lora-factory/ai-toolkit-worker:latest` (`sha256:ff03d82c3ff7e5dfe20972d4f7c475ca93366d60e92ba51cb2fb633346fea46f`, 554,8 s, disque `amazonia-vm` inchangé à 23 %).
+  - **Smoke test live E2E 50 steps `SUCCEEDED`** (`lf-smoke-smoke-l4-v2-20261128-085350`, `europe-west4`, `g2-standard-8`, 1× NVIDIA L4 22 Go VRAM, `SPOT` strict, `maxRunDuration=1800s`, exécution conteneur **246,05 s**, 1,45 s/it sur SDXL `bf16` rank=16) :
+    - Poids LoRA `.safetensors` écrits directement via GCS Fuse : `gs://amazonia-sim-runs/lora-factory/smoke_l4_v2/lf-smoke-smoke-l4-v2-20261128-085350/output/smoke_l4_v2_sdxl/smoke_l4_v2_sdxl.safetensors` (**85,44 Mo**).
+    - 4 images témoins générées (2 baseline `step 0` + 2 entraînées `step 50`) dans `.../output/smoke_l4_v2_sdxl/samples/`.
+    - VM Spot détruite automatiquement à la fin du job (zéro GPU persistant).

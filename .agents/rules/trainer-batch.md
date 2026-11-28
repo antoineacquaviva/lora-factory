@@ -14,7 +14,8 @@ description: "Regles entrainement GPU Cloud Batch L4 Spot, GCS Fuse, Cloud Build
    - Machine fixe: `g2-standard-8` (1x NVIDIA L4 24 Go VRAM, 32 Go RAM).
    - Provisionnement obligatoire: `SPOT` (aucun fallback silencieux vers `STANDARD`).
    - Coupe-circuit obligatoire: `maxRunDuration` issu de `training.max_run_duration_seconds` (plafonne a 14400 s).
-   - Stockage: montage natif **GCS Fuse** du bucket GCS contenant le dataset exporte et le dossier de sortie des checkpoints/samples (`.safetensors` + images temoins).
+   - Stockage: montage natif **GCS Fuse** sous `/mnt/disks/gcs` (chemin inscriptible requis sur Container-Optimized OS de Cloud Batch, `/mnt` etant en lecture seule) contenant le dataset exporte et le dossier de sortie des checkpoints/samples (`.safetensors` + images temoins).
+   - Runnable container: toujours declarer explicitement `entrypoint: "python"` et `commands: ["/app/entrypoint.py", ...]` (Cloud Batch contourne l'`ENTRYPOINT` Dockerfile si `entrypoint` est omis).
 
 3. **Configuration `ai-toolkit` generee**
    - Generer un fichier YAML `ai-toolkit` deterministe par cible (`sdxl` en `bf16`, `flux` en `fp8`) a partir de `FilterSpec`.
