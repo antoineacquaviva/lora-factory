@@ -509,12 +509,13 @@ def find_latest_gcs_job_id(spec: FilterSpec) -> str:
         raise FileNotFoundError(msg)
 
     job_ids = sorted(
-        line.rstrip("/").rsplit("/", 1)[-1]
+        name
         for line in out.splitlines()
         if line.strip().endswith("/")
+        and (name := line.rstrip("/").rsplit("/", 1)[-1]).startswith(("lf-train-", "lf-smoke-"))
     )
     if not job_ids:
-        msg = f"No job directories found under {base_uri}"
+        msg = f"No training job directories (lf-train-*/lf-smoke-*) found under {base_uri}"
         raise FileNotFoundError(msg)
     return job_ids[-1]
 

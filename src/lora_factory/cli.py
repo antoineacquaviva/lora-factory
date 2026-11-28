@@ -10,6 +10,7 @@ import typer
 from pydantic import ValidationError
 
 from lora_factory import __version__
+from lora_factory.apply import parse_strengths, run_apply
 from lora_factory.audit import generate_audit_report
 from lora_factory.caption import run_captioning
 from lora_factory.dataset import export_dataset
@@ -298,3 +299,97 @@ def pull(
         typer.echo(f"    - {sf} ({size_mb:.1f} MB)")
     typer.echo(f"  samples:       {len(res.sample_images)} image(s)")
     typer.echo(f"  gcs console:   {res.console_url}")
+
+
+@app.command()
+def apply(
+    spec_path: SpecArg,
+    input_dir: Annotated[
+        str | None,
+        typer.Option(
+            "--input",
+            help="Local folder or gs:// URI of photos/drawings to stylize "
+            "(defaults to gs://<bucket>/<prefix>/<name>/to_stylize).",
+        ),
+    ] = None,
+    strengths: Annotated[
+        str,
+        typer.Option(
+            "--strengths",
+            help="Comma-separated img2img denoising strengths (e.g. '0.45,0.60,0.75').",
+        ),
+    ] = "0.45,0.60,0.75",
+    lora_scale: Annotated[
+        float,
+        typer.Option("--lora-scale", help="LoRA adapter weight (typically 0.65 to 1.0)."),
+    ] = 0.85,
+    steps: Annotated[
+        int,
+        typer.Option("--steps", help="Number of SDXL denoising steps."),
+    ] = 30,
+    guidance: Annotated[
+        float,
+        typer.Option("--guidance", help="Classifier-free guidance scale."),
+    ] = 6.5,
+    prompt: Annotated[
+        str | None,
+        typer.Option("--prompt", help="Optional manual prompt override for all images."),
+    ] = None,
+    auto_prompt: Annotated[
+        bool,
+        typer.Option(
+            "--auto-prompt/--no-auto-prompt",
+            help="Use Vertex AI Gemini to auto-describe each input image subject.",
+        ),
+    ] = True,
+    checkpoint: Annotated[
+        str | None,
+        typer.Option("--checkpoint", help="Optional step number (e.g. '1500') instead of final."),
+    ] = None,
+    lora_uri: Annotated[
+        str | None,
+        typer.Option("--lora-uri", help="Optional explicit gs:// URI to a .safetensors LoRA."),
+    ] = None,
+    project: ProjectOpt = None,
+    dry_run: DryRunOpt = False,
+    sync: SyncOpt = True,
+    tag: TagOpt = "latest",
+) -> None:
+    """Apply a trained SDXL LoRA filter (img2img) on images via Cloud Batch L4 Spot."""
+    spec = _load_or_exit(spec_path)
+    try:
+        parsed_strengths = parse_strengths(strengths)
+        plan = run_apply(
+            spec,
+            input_source=input_dir,
+            project_id=project,
+            lora_gcs_uri=lora_uri,
+            checkpoint=checkpoint,
+            strengths=parsed_strengths,
+            lora_scale=lora_scale,
+            num_inference_steps=steps,
+            guidance_scale=guidance,
+            prompt_override=prompt,
+            auto_prompt=auto_prompt,
+            dry_run=dry_run,
+            sync_gcs=sync,
+            image_tag=tag,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        typer.secho(f"APPLY FAILED: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    status_label = (
+        "SUBMITTED" if plan.submitted else ("DRY-RUN READY" if dry_run else "BLOCKED (GPU QUOTA)")
+    )
+    color = typer.colors.GREEN if plan.submitted or dry_run else typer.colors.YELLOW
+    typer.secho(f"APPLY {status_label}: {plan.job_id}", fg=color)
+    typer.echo(f"  images:        {plan.input_count} input(s) x strengths={plan.strengths}")
+    typer.echo(f"  lora:          {plan.lora_gcs_uri} (scale={plan.lora_scale})")
+    typer.echo(f"  region / gpu:  {plan.region} | g2-standard-8 (1x nvidia-l4, SPOT)")
+    typer.echo(f"  gcs outputs:   {plan.gcs_output_uri}")
+    typer.echo(f"  gcs console:   {plan.console_output_url}")
+    typer.echo(f"  quota status:  {plan.quota_message}")
+
+    if not plan.quota_ok:
+        raise typer.Exit(code=3)
