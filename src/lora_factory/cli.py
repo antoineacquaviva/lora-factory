@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Annotated
 
@@ -9,7 +10,9 @@ import typer
 from pydantic import ValidationError
 
 from lora_factory import __version__
-from lora_factory.schemas import load_spec
+from lora_factory.audit import generate_audit_report
+from lora_factory.extract import run_extraction
+from lora_factory.schemas import CropScale, load_spec
 
 app = typer.Typer(
     name="lora-factory",
@@ -18,6 +21,18 @@ app = typer.Typer(
 )
 
 SpecArg = Annotated[Path, typer.Argument(help="Path to a YAML filter specification file.")]
+ProjectOpt = Annotated[
+    str | None,
+    typer.Option("--project", help="Optional GCP project ID override (defaults to ADC)."),
+]
+
+
+def _load_or_exit(spec_path: Path):
+    try:
+        return load_spec(spec_path)
+    except (FileNotFoundError, ValueError, ValidationError) as exc:
+        typer.secho(f"INVALID SPEC ({spec_path}):\n{exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
 
 
 @app.command()
@@ -29,12 +44,7 @@ def version() -> None:
 @app.command()
 def validate(spec_path: SpecArg) -> None:
     """Validate a YAML filter specification against Pydantic v2 and FinOps contracts."""
-    try:
-        spec = load_spec(spec_path)
-    except (FileNotFoundError, ValueError, ValidationError) as exc:
-        typer.secho(f"INVALID SPEC ({spec_path}):\n{exc}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=1) from exc
-
+    spec = _load_or_exit(spec_path)
     targets = ", ".join(t.value for t in spec.training.targets)
     typer.secho(f"VALID SPEC: {spec.name}", fg=typer.colors.GREEN)
     typer.echo(f"  mode:          {spec.mode.value}")
@@ -48,32 +58,58 @@ def validate(spec_path: SpecArg) -> None:
 
 
 @app.command()
-def extract(spec_path: SpecArg) -> None:
-    """Extract multi-scale visual crops via Vertex AI Gemini Flash (Jalon 1)."""
-    _ = load_spec(spec_path)
-    typer.secho("`extract` sera implemente au Jalon 1.", fg=typer.colors.YELLOW, err=True)
-    raise typer.Exit(code=2)
+def extract(spec_path: SpecArg, project: ProjectOpt = None) -> None:
+    """Extract multi-scale visual crops via Vertex AI Gemini Flash + Pillow bucketing."""
+    spec = _load_or_exit(spec_path)
+    start = time.perf_counter()
+    try:
+        manifest = run_extraction(spec, project_id=project)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        typer.secho(f"EXTRACT FAILED: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    elapsed = time.perf_counter() - start
+    kept = [c for c in manifest.crops if c.kept and not c.blacklisted]
+    kept_full = sum(1 for c in kept if c.scale is CropScale.FULL_SHOT)
+    kept_detail = sum(1 for c in kept if c.scale is CropScale.DETAIL_CROP)
+    dropped = sum(1 for c in manifest.crops if not c.kept)
+
+    typer.secho(f"EXTRACT COMPLETE: {spec.name} ({elapsed:.2f}s)", fg=typer.colors.GREEN)
+    typer.echo(f"  source images: {len(manifest.source_images)}")
+    typer.echo(f"  active crops:  {len(kept)} (full={kept_full}, detail={kept_detail})")
+    typer.echo(f"  dropped:       {dropped}")
+    typer.echo(f"  manifest:      {spec.run_dir() / 'manifest.json'}")
 
 
 @app.command()
 def caption(spec_path: SpecArg) -> None:
     """Generate differential captions with statistical anti-leak audit (Jalon 2)."""
-    _ = load_spec(spec_path)
+    _ = _load_or_exit(spec_path)
     typer.secho("`caption` sera implemente au Jalon 2.", fg=typer.colors.YELLOW, err=True)
     raise typer.Exit(code=2)
 
 
 @app.command()
 def audit(spec_path: SpecArg) -> None:
-    """Render static serverless audit_report.html (Jalon 1)."""
-    _ = load_spec(spec_path)
-    typer.secho("`audit` sera implemente au Jalon 1.", fg=typer.colors.YELLOW, err=True)
-    raise typer.Exit(code=2)
+    """Render standalone static audit_report.html and sync YAML blacklist (<=1s)."""
+    spec = _load_or_exit(spec_path)
+    start = time.perf_counter()
+    try:
+        output_path, manifest = generate_audit_report(spec)
+    except (FileNotFoundError, ValueError) as exc:
+        typer.secho(f"AUDIT FAILED: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
+
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    active = sum(1 for c in manifest.crops if c.kept and not c.blacklisted)
+    blacklisted = sum(1 for c in manifest.crops if c.kept and c.blacklisted)
+    typer.secho(f"AUDIT GENERATED: {output_path} ({elapsed_ms:.0f} ms)", fg=typer.colors.GREEN)
+    typer.echo(f"  active crops:  {active} | blacklisted: {blacklisted}")
 
 
 @app.command()
 def train(spec_path: SpecArg) -> None:
     """Sync dataset to GCS and launch Cloud Batch L4 Spot ai-toolkit job (Jalon 3)."""
-    _ = load_spec(spec_path)
+    _ = _load_or_exit(spec_path)
     typer.secho("`train` sera implemente au Jalon 3.", fg=typer.colors.YELLOW, err=True)
     raise typer.Exit(code=2)

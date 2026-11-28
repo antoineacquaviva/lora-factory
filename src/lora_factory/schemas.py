@@ -250,6 +250,17 @@ class FilterSpec(BaseModel):
         return base / self.name
 
 
+class SourceImageRecord(BaseModel):
+    """Metadata for an original raw input image processed during extraction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    filename: str = Field(..., min_length=1)
+    path: str = Field(..., min_length=1)
+    width: int = Field(..., ge=1)
+    height: int = Field(..., ge=1)
+
+
 class CropRecord(BaseModel):
     """Metadata for a single candidate or retained crop produced by `extract`."""
 
@@ -259,6 +270,8 @@ class CropRecord(BaseModel):
     source_image: str = Field(..., min_length=1)
     scale: CropScale
     box_2d: BoundingBox2D
+    raw_box_2d: BoundingBox2D | None = None
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     label: str = ""
     crop_path: str | None = None
     width: int = Field(..., ge=1)
@@ -301,6 +314,7 @@ class DatasetManifest(BaseModel):
     spec_name: str
     mode: FilterMode
     trigger_word: str
+    source_images: list[SourceImageRecord] = Field(default_factory=list)
     crops: list[CropRecord] = Field(default_factory=list)
     captions: dict[str, CaptionRecord] = Field(default_factory=dict)
     token_stats: list[TokenStat] = Field(default_factory=list)
