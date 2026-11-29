@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import secrets
 import subprocess
 import sys
@@ -27,6 +28,35 @@ def _run(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[s
     return proc
 
 
+def _read_existing_access_token(service: str, region: str, project_id: str) -> str | None:
+    proc = _run(
+        [
+            "gcloud",
+            "--quiet",
+            "run",
+            "services",
+            "describe",
+            service,
+            f"--project={project_id}",
+            f"--region={region}",
+            "--format=json(spec.template.spec.containers)",
+        ],
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        data = json.loads(proc.stdout)
+        containers = data.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
+        for container in containers:
+            for env in container.get("env", []):
+                if env.get("name") == "APP_ACCESS_TOKEN" and env.get("value"):
+                    return str(env["value"]).strip()
+    except (ValueError, KeyError, TypeError):
+        return None
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Build remotely via Cloud Build and deploy CPU Cloud Run API (scale-to-zero)."
@@ -43,13 +73,27 @@ def main() -> int:
     parser.add_argument(
         "--token",
         default=None,
-        help="Optional explicit APP_ACCESS_TOKEN (if omitted, generates a new 32-byte secret).",
+        help="Optional explicit APP_ACCESS_TOKEN (reuses existing Cloud Run token if omitted).",
+    )
+    parser.add_argument(
+        "--rotate-token",
+        action="store_true",
+        help="Force generating a brand-new APP_ACCESS_TOKEN even if the service already exists.",
     )
     args = parser.parse_args()
 
     project_id = resolve_gcp_project(args.project)
     image_uri = f"{args.region}-docker.pkg.dev/{project_id}/{args.repo}/web-api:latest"
-    access_token = args.token.strip() if args.token else secrets.token_urlsafe(24)
+    reused_existing_token = False
+    if args.token:
+        access_token = args.token.strip()
+    elif not args.rotate_token and (
+        existing := _read_existing_access_token(args.service, args.region, project_id)
+    ):
+        access_token = existing
+        reused_existing_token = True
+    else:
+        access_token = secrets.token_urlsafe(24)
 
     print(f"[1/2] Remote Cloud Build -> {image_uri} ...")
     _run(
@@ -133,7 +177,9 @@ def main() -> int:
             f"--region={args.region} --project={project_id} "
             '--member="allUsers" --role="roles/run.invoker"'
         )
-    if not args.token:
+    if reused_existing_token:
+        print("ACCESS TOKEN: preserved existing Cloud Run APP_ACCESS_TOKEN.")
+    elif not args.token:
         print(f"GENERATED ACCESS TOKEN (save securely, never commit): {access_token}")
     return 0
 

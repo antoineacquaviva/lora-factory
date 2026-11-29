@@ -100,12 +100,25 @@ class FakeGcpRestClient:
         return record
 
     def batch_get_job(self, region: str, job_id: str) -> dict[str, Any] | None:
-        _ = region
-        return self.jobs.get(job_id)
+        job = self.jobs.get(job_id)
+        if job is None:
+            return None
+        if f"/locations/{region}/jobs/" not in str(job.get("name", "")):
+            return None
+        return job
 
     def batch_list_jobs(self, region: str, *, page_size: int = 50) -> list[dict[str, Any]]:
-        _ = (region, page_size)
-        return list(self.jobs.values())
+        _ = page_size
+        return [
+            j for j in self.jobs.values() if f"/locations/{region}/jobs/" in str(j.get("name", ""))
+        ]
+
+    def batch_delete_job(self, region: str, job_id: str) -> dict[str, Any]:
+        job = self.batch_get_job(region, job_id)
+        if job is None:
+            return {}
+        job["status"]["state"] = "DELETION_IN_PROGRESS"
+        return {"name": job["name"], "done": False}
 
 
 def _wsgi_call(
@@ -502,3 +515,157 @@ def test_sanitize_upload_filename() -> None:
     assert sanitize_upload_filename("../../Mon Chat (été).JPG") == "Mon_Chat_t.jpg"
     assert sanitize_upload_filename("photo.webp") == "photo.webp"
     assert sanitize_upload_filename("script.exe") == "script.png"
+
+
+def test_quota_diagnosis_cancel_and_fallback_region_retry() -> None:
+    app, gcp = _make_app()
+    auth = {"Authorization": "Bearer super-secret-test-token"}
+    png_bytes = _sample_png_bytes()
+
+    # 1) Filters expose available L4 Spot regions and single-GPU quota metadata
+    code, _, raw = _wsgi_call(app, "GET", "/api/filters", headers=auth)
+    assert code == 200
+    f_data = json.loads(raw)
+    assert f_data["max_concurrent_gpus"] == 1
+    assert [r["id"] for r in f_data["available_regions"]] == ["europe-west4", "europe-west1"]
+
+    # 2) Submit Job 1 (Niveau 1) and mark it RUNNING in europe-west4
+    code, _, raw = _wsgi_call(
+        app,
+        "POST",
+        "/api/jobs",
+        body=json.dumps({"filter": "amazonia_tribal"}).encode(),
+        headers={**auth, "Content-Type": "application/json"},
+    )
+    job1 = json.loads(raw)["job_id"]
+    _wsgi_call(
+        app,
+        "POST",
+        f"/api/jobs/amazonia_tribal/{job1}/inputs?filename=iguane.png",
+        body=png_bytes,
+        headers={**auth, "Content-Type": "image/png"},
+    )
+    code, _, raw = _wsgi_call(
+        app,
+        "POST",
+        f"/api/jobs/amazonia_tribal/{job1}/submit",
+        body=json.dumps({"mode": "controlnet_canny", "strengths": [0.4]}).encode(),
+        headers={**auth, "Content-Type": "application/json"},
+    )
+    assert code == 202
+    sub1 = json.loads(raw)
+    assert sub1["active_gpu_jobs_count"] == 0
+    assert sub1["quota_warning"] is None
+    gcp.jobs[job1]["status"]["state"] = "RUNNING"
+    gcp.jobs[job1]["createTime"] = "2026-11-29T19:52:50Z"
+
+    # 3) Submit Job 2 (Niveau 2) while Job 1 is RUNNING -> receives quota_warning
+    code, _, raw = _wsgi_call(
+        app,
+        "POST",
+        "/api/jobs",
+        body=json.dumps({"filter": "amazonia_tribal_graphic"}).encode(),
+        headers={**auth, "Content-Type": "application/json"},
+    )
+    job2 = json.loads(raw)["job_id"]
+    _wsgi_call(
+        app,
+        "POST",
+        f"/api/jobs/amazonia_tribal_graphic/{job2}/inputs?filename=tapir.png",
+        body=png_bytes,
+        headers={**auth, "Content-Type": "image/png"},
+    )
+    code, _, raw = _wsgi_call(
+        app,
+        "POST",
+        f"/api/jobs/amazonia_tribal_graphic/{job2}/submit",
+        body=json.dumps({"mode": "controlnet_canny", "strengths": [0.45]}).encode(),
+        headers={**auth, "Content-Type": "application/json"},
+    )
+    assert code == 202
+    sub2 = json.loads(raw)
+    assert sub2["active_gpu_jobs_count"] == 1
+    assert sub2["quota_warning"] is not None
+    assert "GPU L4" in sub2["quota_warning"]
+
+    # Simulate Cloud Batch OPERATIONAL_INFO stockout event on Job 2 while Job 1 is RUNNING
+    gcp.jobs[job2]["createTime"] = "2026-11-29T19:56:15Z"
+    gcp.jobs[job2]["status"]["state"] = "SCHEDULED"
+    gcp.jobs[job2]["status"]["statusEvents"].append(
+        {
+            "eventTime": "2026-11-29T19:58:24Z",
+            "type": "OPERATIONAL_INFO",
+            "description": (
+                "VM in Managed Instance Group meets error: Batch Error: "
+                "code - CODE_GCE_ZONE_RESOURCE_POOL_EXHAUSTED"
+            ),
+        }
+    )
+
+    # Because Job 1 holds the single GPU quota, Job 2 diagnoses waiting_quota (NOT fallback switch)
+    code, _, raw = _wsgi_call(app, "GET", f"/api/jobs/amazonia_tribal_graphic/{job2}", headers=auth)
+    assert code == 200
+    j2_detail = json.loads(raw)
+    assert j2_detail["status_info"]["code"] == "waiting_quota"
+    assert j2_detail["status_info"]["suggest_fallback_region"] is None
+    assert "Amazonia Tribal" in j2_detail["status_info"]["summary"]
+    assert j2_detail["status_info"]["can_cancel"] is True
+
+    # 4) Once Job 1 succeeds, Job 2 diagnoses waiting_spot_capacity -> suggests europe-west1
+    gcp.jobs[job1]["status"]["state"] = "SUCCEEDED"
+    code, _, raw = _wsgi_call(app, "GET", f"/api/jobs/amazonia_tribal_graphic/{job2}", headers=auth)
+    assert code == 200
+    j2_stockout = json.loads(raw)
+    assert j2_stockout["status_info"]["code"] == "waiting_spot_capacity"
+    assert j2_stockout["status_info"]["suggest_fallback_region"] == "europe-west1"
+    assert j2_stockout["status_info"]["can_retry"] is True
+
+    # 5) Retry Job 2 on fallback region europe-west1 (cancel old + GCS copy + preserve prompts)
+    code, _, raw = _wsgi_call(
+        app,
+        "POST",
+        f"/api/jobs/amazonia_tribal_graphic/{job2}/retry",
+        body=json.dumps({"region": "europe-west1", "cancel_original": True}).encode(),
+        headers={**auth, "Content-Type": "application/json"},
+    )
+    assert code == 202, raw.decode()
+    retried = json.loads(raw)
+    job3 = retried["job_id"]
+    assert job3 != job2
+    assert retried["cancelled_previous"] is True
+    assert retried["region"] == "europe-west1"
+    assert gcp.jobs[job2]["status"]["state"] == "DELETION_IN_PROGRESS"
+
+    # New job runs in europe-west1 while pulling worker image from europe-west4 Artifact Registry
+    b3 = gcp.jobs[job3]
+    assert "/locations/europe-west1/jobs/" in b3["name"]
+    img_uri = b3["taskGroups"][0]["taskSpec"]["runnables"][0]["container"]["imageUri"]
+    assert img_uri.startswith("europe-west4-docker.pkg.dev/")
+    pol3 = b3["allocationPolicy"]["instances"][0]["policy"]
+    assert pol3["provisioningModel"] == "SPOT"
+    assert pol3["machineType"] == "g2-standard-8"
+    assert (
+        "amazonia-sim-runs",
+        f"lora-factory/amazonia_tribal_graphic/apply/{job3}/inputs/tapir.png",
+    ) in gcp.objects
+
+    # Gallery discovers active job in europe-west1 too
+    code, _, raw = _wsgi_call(app, "GET", "/api/gallery", headers=auth)
+    assert code == 200
+    gal = json.loads(raw)
+    active_ids = [(a["job_id"], a["region"]) for a in gal["active_jobs"]]
+    assert (job3, "europe-west1") in active_ids
+
+    # 6) Explicit cancel on Job 3 transitions it to DELETION_IN_PROGRESS
+    code, _, raw = _wsgi_call(
+        app,
+        "POST",
+        f"/api/jobs/amazonia_tribal_graphic/{job3}/cancel",
+        body=json.dumps({"region": "europe-west1"}).encode(),
+        headers={**auth, "Content-Type": "application/json"},
+    )
+    assert code == 200
+    cancelled = json.loads(raw)
+    assert cancelled["cancelled"] is True
+    assert cancelled["region"] == "europe-west1"
+    assert gcp.jobs[job3]["status"]["state"] == "DELETION_IN_PROGRESS"

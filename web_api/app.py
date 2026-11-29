@@ -22,7 +22,7 @@ import time
 import urllib.parse
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +64,18 @@ SAFE_REL_FILE_RE = re.compile(r"^(outputs|inputs)/[A-Za-z0-9._/-]{1,200}$")
 CHECKPOINT_STEP_RE = re.compile(r"_(\d{6,9})\.safetensors$")
 JOB_TS_RE = re.compile(r"(\d{8})-(\d{6})$")
 ACTIVE_BATCH_STATES = frozenset({"QUEUED", "SCHEDULED", "RUNNING"})
+ALLOWED_GPU_REGIONS = ("europe-west4", "europe-west1")
+MAX_CONCURRENT_GPUS = 1
+REGION_UI_METADATA: dict[str, dict[str, str]] = {
+    "europe-west4": {
+        "id": "europe-west4",
+        "label": "europe-west4 (Pays-Bas — 3 zones L4, défaut)",
+    },
+    "europe-west1": {
+        "id": "europe-west1",
+        "label": "europe-west1 (Belgique — 2 zones L4, secours)",
+    },
+}
 
 # Curated display metadata & recommended defaults for trained LoRA filters ("niveaux 1 et 2")
 FILTER_UI_PRESETS: dict[str, dict[str, Any]] = {
@@ -241,6 +253,228 @@ def _infer_spec_from_batch_job(job: dict[str, Any]) -> str | None:
     return None
 
 
+def _extract_region_from_batch_job(job: dict[str, Any], default: str = "europe-west4") -> str:
+    full_name = str(job.get("name", ""))
+    match = re.search(r"/locations/([^/]+)/jobs/", full_name)
+    if match:
+        return match.group(1)
+    labels = job.get("labels") or {}
+    if isinstance(labels, dict) and labels.get("region"):
+        return str(labels["region"])
+    return default
+
+
+def _fallback_region_for(region: str) -> str | None:
+    for candidate in ALLOWED_GPU_REGIONS:
+        if candidate != region:
+            return candidate
+    return None
+
+
+def _diagnose_batch_status(
+    state: str,
+    events: list[dict[str, Any]],
+    *,
+    region: str,
+    other_active_jobs: list[dict[str, Any]] | None = None,
+    current_create_time: str | None = None,
+) -> dict[str, Any]:
+    """Translate raw Cloud Batch state & statusEvents into clear, actionable French UX metadata."""
+    fallback = _fallback_region_for(region)
+    op_events = [
+        str(ev.get("description") or "").strip()
+        for ev in events
+        if str(ev.get("type") or "").upper() == "OPERATIONAL_INFO"
+        and str(ev.get("description") or "").strip()
+    ]
+    last_op_desc = op_events[-1] if op_events else None
+    last_desc = (
+        str(events[-1].get("description") or "").strip()
+        if events and events[-1].get("description")
+        else None
+    )
+
+    if state == "SUCCEEDED":
+        return {
+            "code": "succeeded",
+            "severity": "ok",
+            "badge_label": "Terminé",
+            "summary": "Traitement terminé avec succès.",
+            "hint": "",
+            "raw_detail": None,
+            "can_cancel": False,
+            "can_retry": False,
+            "suggest_fallback_region": None,
+        }
+
+    if state in ("DELETION_IN_PROGRESS", "CANCELLED"):
+        return {
+            "code": "cancelling",
+            "severity": "warn",
+            "badge_label": "Annulation en cours...",
+            "summary": "Annulation du lot demandée sur Cloud Batch.",
+            "hint": "La VM GPU (si active) est arrêtée automatiquement.",
+            "raw_detail": last_op_desc,
+            "can_cancel": False,
+            "can_retry": True,
+            "suggest_fallback_region": None,
+        }
+
+    if state == "FAILED":
+        upper_last = (last_desc or "").upper()
+        if "PREEMPT" in upper_last:
+            summary = "La VM GPU Spot a été interrompue par Google Cloud avant la fin du lot."
+            hint = (
+                "Les images déjà générées sont conservées dans ta galerie. "
+                "Clique sur « Relancer » sans ré-uploader les images."
+            )
+        else:
+            summary = "Le traitement GPU a échoué."
+            hint = "Tu peux relancer ce lot en 1 clic sans ré-uploader tes images."
+        return {
+            "code": "failed",
+            "severity": "err",
+            "badge_label": "Échec",
+            "summary": summary,
+            "hint": hint,
+            "raw_detail": last_desc,
+            "can_cancel": False,
+            "can_retry": True,
+            "suggest_fallback_region": fallback,
+        }
+
+    if state == "RUNNING":
+        return {
+            "code": "running",
+            "severity": "info",
+            "badge_label": "Stylisation GPU en cours...",
+            "summary": f"GPU L4 Spot actif ({region}) — génération des rendus en cours...",
+            "hint": "Les images apparaissent au fil de l'eau dans ta galerie ci-dessous.",
+            "raw_detail": None,
+            "can_cancel": True,
+            "can_retry": False,
+            "suggest_fallback_region": None,
+        }
+
+    # QUEUED or SCHEDULED
+    others = other_active_jobs or []
+    running_others = [j for j in others if j.get("state") == "RUNNING"]
+    earlier_others = [
+        j
+        for j in others
+        if j.get("state") in ("QUEUED", "SCHEDULED")
+        and j.get("create_time")
+        and current_create_time
+        and str(j["create_time"]) < str(current_create_time)
+    ]
+    blockers = running_others or earlier_others
+
+    if blockers:
+        blocker = blockers[0]
+        blocker_title = str(
+            blocker.get("filter_title") or blocker.get("job_id") or "un autre traitement"
+        )
+        return {
+            "code": "waiting_quota",
+            "severity": "warn",
+            "badge_label": "En attente du GPU (1/1)",
+            "summary": (
+                f"En attente : « {blocker_title} » utilise déjà l'unique GPU L4 autorisé "
+                f"(quota projet : {MAX_CONCURRENT_GPUS}/{MAX_CONCURRENT_GPUS})."
+            ),
+            "hint": (
+                "Inutile de relancer : ce lot démarrera automatiquement dès la fin du lot en cours."
+            ),
+            "raw_detail": last_op_desc,
+            "can_cancel": True,
+            "can_retry": False,
+            "suggest_fallback_region": None,
+        }
+
+    op_upper = (last_op_desc or "").upper()
+    is_stockout = any(
+        needle in op_upper
+        for needle in (
+            "RESOURCE_POOL_EXHAUSTED",
+            "DOES NOT HAVE ENOUGH RESOURCES",
+            "STOCKOUT",
+        )
+    )
+    is_quota = any(
+        needle in op_upper
+        for needle in (
+            "QUOTA_EXCEEDED",
+            "PREEMPTIBLE_NVIDIA_L4_GPUS",
+            "GPUS_ALL_REGIONS",
+        )
+    )
+
+    if is_stockout:
+        hint = (
+            f"Tu peux patienter quelques minutes ou basculer en 1 clic vers {fallback} "
+            "(région de secours) sans ré-uploader tes images."
+            if fallback
+            else "Google Cloud réessaie automatiquement dans les zones disponibles."
+        )
+        return {
+            "code": "waiting_spot_capacity",
+            "severity": "warn",
+            "badge_label": "Attente stock GPU Spot...",
+            "summary": (
+                f"Pénurie temporaire de GPU L4 Spot en {region} — Google Cloud réessaie "
+                "automatiquement (ce n'est pas un échec)."
+            ),
+            "hint": hint,
+            "raw_detail": last_op_desc,
+            "can_cancel": True,
+            "can_retry": True,
+            "suggest_fallback_region": fallback,
+        }
+
+    if is_quota:
+        return {
+            "code": "waiting_quota",
+            "severity": "warn",
+            "badge_label": "Attente libération GPU...",
+            "summary": (
+                "Le quota GPU L4 Spot (1/1) est en cours de libération par la VM précédente."
+            ),
+            "hint": (
+                "Google Cloud réessaie automatiquement d'ici quelques minutes. "
+                "Tu peux aussi cliquer sur « Relancer » pour forcer un essai immédiat."
+            ),
+            "raw_detail": last_op_desc,
+            "can_cancel": True,
+            "can_retry": True,
+            "suggest_fallback_region": None,
+        }
+
+    if state == "QUEUED":
+        return {
+            "code": "queued",
+            "severity": "info",
+            "badge_label": "En file d'attente",
+            "summary": f"Lot soumis sur Cloud Batch ({region})...",
+            "hint": "Allocation d'une VM GPU L4 Spot imminente.",
+            "raw_detail": last_op_desc,
+            "can_cancel": True,
+            "can_retry": False,
+            "suggest_fallback_region": None,
+        }
+
+    return {
+        "code": "provisioning",
+        "severity": "warn",
+        "badge_label": "Démarrage VM GPU L4 Spot...",
+        "summary": f"Démarrage de la VM GPU L4 Spot en {region} (~2–3 min)...",
+        "hint": "Les images apparaîtront automatiquement dans ta galerie dès qu'elles sont prêtes.",
+        "raw_detail": last_op_desc,
+        "can_cancel": True,
+        "can_retry": False,
+        "suggest_fallback_region": None,
+    }
+
+
 def _build_variant_download_name(
     source_filename: str,
     short_level: str,
@@ -371,6 +605,116 @@ class LoraStudioApp:
             return spec.training.gcp_region
         return os.environ.get("GCP_REGION", "europe-west4")
 
+    def _candidate_regions(self, preferred: str | None = None) -> list[str]:
+        ordered: list[str] = []
+        for reg in (preferred, self._default_region(), *ALLOWED_GPU_REGIONS):
+            if reg and reg in ALLOWED_GPU_REGIONS and reg not in ordered:
+                ordered.append(reg)
+        return ordered or list(ALLOWED_GPU_REGIONS)
+
+    def _list_batch_jobs_all_regions(self, *, page_size: int = 20) -> list[dict[str, Any]]:
+        regions = self._candidate_regions()
+        all_jobs: list[dict[str, Any]] = []
+        errors: list[Exception] = []
+
+        def _fetch(reg: str) -> list[dict[str, Any]]:
+            return self.gcp.batch_list_jobs(reg, page_size=page_size)
+
+        with ThreadPoolExecutor(max_workers=len(regions)) as pool:
+            futures = [(reg, pool.submit(_fetch, reg)) for reg in regions]
+            for _, fut in futures:
+                try:
+                    all_jobs.extend(fut.result())
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+        if not all_jobs and len(errors) == len(regions):
+            raise errors[0]
+
+        all_jobs.sort(key=lambda j: str(j.get("createTime", "")), reverse=True)
+        return all_jobs
+
+    def _get_batch_job_with_region(
+        self,
+        job_id: str,
+        *,
+        preferred_region: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        regions = self._candidate_regions(preferred_region)
+        for reg in regions:
+            found = self.gcp.batch_get_job(reg, job_id)
+            if found is not None:
+                return found, _extract_region_from_batch_job(found, reg)
+        return None, regions[0]
+
+    def _extract_active_apply_jobs(
+        self, raw_batch_jobs: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Extract active lf-apply-* jobs across regions with enriched diagnosis."""
+        active_raw: list[dict[str, Any]] = []
+        default_reg = self._default_region()
+        for job in raw_batch_jobs:
+            full_name = str(job.get("name", ""))
+            jid = full_name.rsplit("/", 1)[-1]
+            if not jid.startswith("lf-apply-"):
+                continue
+            status = job.get("status") or {}
+            st = str(status.get("state", "UNKNOWN"))
+            if st not in ACTIVE_BATCH_STATES:
+                continue
+            sp_name = _infer_spec_from_batch_job(job)
+            if not sp_name or sp_name not in self._specs_cache:
+                continue
+            ui_meta = _default_filter_ui_meta(self._specs_cache[sp_name])
+            reg = _extract_region_from_batch_job(job, default_reg)
+            events = [
+                {
+                    "time": ev.get("eventTime"),
+                    "type": ev.get("type"),
+                    "description": ev.get("description"),
+                }
+                for ev in (status.get("statusEvents") or [])
+            ]
+            active_raw.append(
+                {
+                    "job_id": jid,
+                    "spec_name": sp_name,
+                    "filter_title": f"{ui_meta['level_label']} — {ui_meta['title']}",
+                    "state": st,
+                    "region": reg,
+                    "create_time": job.get("createTime"),
+                    "events": events,
+                }
+            )
+
+        # Sort RUNNING first, then oldest QUEUED/SCHEDULED first (natural queue order)
+        active_raw.sort(
+            key=lambda j: (0 if j["state"] == "RUNNING" else 1, str(j.get("create_time") or ""))
+        )
+
+        enriched: list[dict[str, Any]] = []
+        for item in active_raw:
+            others = [o for o in active_raw if o["job_id"] != item["job_id"]]
+            status_info = _diagnose_batch_status(
+                str(item["state"]),
+                item["events"],
+                region=str(item["region"]),
+                other_active_jobs=others,
+                current_create_time=item.get("create_time"),
+            )
+            enriched.append(
+                {
+                    "job_id": item["job_id"],
+                    "spec_name": item["spec_name"],
+                    "filter_title": item["filter_title"],
+                    "state": item["state"],
+                    "region": item["region"],
+                    "create_time": item["create_time"],
+                    "status_info": status_info,
+                }
+            )
+        return enriched
+
     def _studio_bucket_and_prefix(self) -> tuple[str, str]:
         for spec in self._specs_cache.values():
             return spec.training.gcs_bucket, spec.training.gcs_prefix.strip("/")
@@ -414,7 +758,7 @@ class LoraStudioApp:
             headers.extend(
                 [
                     ("Access-Control-Allow-Origin", origin),
-                    ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+                    ("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"),
                     ("Access-Control-Allow-Headers", "Authorization, Content-Type"),
                     ("Access-Control-Max-Age", "3600"),
                 ]
@@ -542,13 +886,24 @@ class LoraStudioApp:
             )
 
         filters_out.sort(key=lambda f: (int(f["level"]), str(f["name"])))
+        default_reg = self._default_region()
+        available_regions = [
+            {
+                "id": reg_id,
+                "label": REGION_UI_METADATA.get(reg_id, {"label": reg_id})["label"],
+                "is_default": reg_id == default_reg,
+            }
+            for reg_id in self._candidate_regions(default_reg)
+        ]
         return self._json_response(
             environ,
             start_response,
             "200 OK",
             {
                 "project_id": self.gcp.project_id,
-                "region": self._default_region(),
+                "region": default_reg,
+                "available_regions": available_regions,
+                "max_concurrent_gpus": MAX_CONCURRENT_GPUS,
                 "max_images_per_job": MAX_IMAGES_PER_JOB,
                 "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
                 "filters": filters_out,
@@ -577,9 +932,7 @@ class LoraStudioApp:
         specs_list = list(self._specs_cache.values())
         with ThreadPoolExecutor(max_workers=max(1, min(6, len(specs_list) + 2))) as pool:
             hidden_future = pool.submit(self._load_hidden_ids)
-            jobs_future = pool.submit(
-                self.gcp.batch_list_jobs, self._default_region(), page_size=20
-            )
+            jobs_future = pool.submit(self._list_batch_jobs_all_regions, page_size=20)
             spec_futures = [pool.submit(_list_spec_summaries, sp) for sp in specs_list]
 
             for fut in spec_futures:
@@ -763,30 +1116,8 @@ class LoraStudioApp:
                 )
             )
 
-        # Surface any currently active Cloud Batch apply jobs so UI auto-tracks them
-        active_jobs: list[dict[str, Any]] = []
-        for job in raw_batch_jobs:
-            full_name = str(job.get("name", ""))
-            jid = full_name.rsplit("/", 1)[-1]
-            if not jid.startswith("lf-apply-"):
-                continue
-            status = job.get("status") or {}
-            st = str(status.get("state", "UNKNOWN"))
-            if st not in ACTIVE_BATCH_STATES:
-                continue
-            sp_name = _infer_spec_from_batch_job(job)
-            if not sp_name or sp_name not in self._specs_cache:
-                continue
-            ui_meta = _default_filter_ui_meta(self._specs_cache[sp_name])
-            active_jobs.append(
-                {
-                    "job_id": jid,
-                    "spec_name": sp_name,
-                    "filter_title": f"{ui_meta['level_label']} — {ui_meta['title']}",
-                    "state": st,
-                    "create_time": job.get("createTime"),
-                }
-            )
+        # Surface all currently active Cloud Batch apply jobs across regions with diagnosis
+        active_jobs = self._extract_active_apply_jobs(raw_batch_jobs)
 
         hidden_originals = sum(1 for g in originals_list if g["hidden"])
         return self._json_response(
@@ -1127,6 +1458,20 @@ class LoraStudioApp:
         prompt_override = str(body.get("prompt_override") or "").strip()
         negative_prompt = str(body.get("negative_prompt") or ANTI_PHOTO_NEGATIVE_PROMPT).strip()
 
+        requested_region = str(body.get("gcp_region") or train_cfg.gcp_region).strip()
+        if requested_region not in ALLOWED_GPU_REGIONS:
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {
+                    "error": (
+                        f"Région GPU invalide '{requested_region}'. "
+                        f"Autorisées : {', '.join(ALLOWED_GPU_REGIONS)}."
+                    )
+                },
+            )
+
         gcs_rel_base = f"{train_cfg.gcs_prefix.strip('/')}/{spec.name}/apply/{job_id}"
         inputs_prefix = f"{gcs_rel_base}/inputs/"
         input_objs = [
@@ -1237,6 +1582,7 @@ class LoraStudioApp:
 
         apply_cfg = {
             "spec_name": spec.name,
+            "gcp_region": requested_region,
             "mode": mode,
             "trigger_word": spec.trigger_word,
             "base_model": SDXL_BASE_MODEL,
@@ -1261,6 +1607,7 @@ class LoraStudioApp:
             content_type="application/json",
         )
 
+        # Artifact Registry worker image always lives in spec.training.gcp_region (europe-west4)
         image_uri = worker_image_uri(
             self.gcp.project_id,
             train_cfg.gcp_region,
@@ -1278,6 +1625,7 @@ class LoraStudioApp:
                 "app": "lora-factory",
                 "filter": spec.name,
                 "mode": mode,
+                "region": requested_region,
                 "source": "web-ui",
             },
         )
@@ -1288,8 +1636,26 @@ class LoraStudioApp:
             content_type="application/json",
         )
 
-        submitted_job = self.gcp.batch_submit_job(train_cfg.gcp_region, job_id, batch_spec)
+        # Check whether another GPU job is already active (project quota = 1 concurrent L4)
+        other_active_count = 0
+        try:
+            existing_active = self._extract_active_apply_jobs(
+                self._list_batch_jobs_all_regions(page_size=15)
+            )
+            other_active_count = sum(1 for j in existing_active if j["job_id"] != job_id)
+        except Exception:  # noqa: BLE001
+            other_active_count = 0
+
+        submitted_job = self.gcp.batch_submit_job(requested_region, job_id, batch_spec)
         state = str((submitted_job.get("status") or {}).get("state") or "QUEUED")
+        quota_warning: str | None = None
+        if other_active_count >= MAX_CONCURRENT_GPUS:
+            quota_warning = (
+                f"{other_active_count} autre(s) traitement(s) GPU déjà actif(s) "
+                f"(quota projet : {MAX_CONCURRENT_GPUS} GPU L4 simultané). "
+                "Ce lot démarrera automatiquement dès que le GPU se libère."
+            )
+        ui_meta = _default_filter_ui_meta(spec)
         console_url = (
             f"https://console.cloud.google.com/storage/browser/{train_cfg.gcs_bucket}/"
             f"{gcs_rel_base}/outputs"
@@ -1301,6 +1667,8 @@ class LoraStudioApp:
             {
                 "job_id": job_id,
                 "spec_name": spec.name,
+                "filter_title": f"{ui_meta['level_label']} — {ui_meta['title']}",
+                "region": requested_region,
                 "mode": mode,
                 "state": state,
                 "input_count": len(config_items),
@@ -1309,6 +1677,8 @@ class LoraStudioApp:
                 "lora_gcs_uri": resolved_lora_uri,
                 "items": config_items,
                 "prompt_warnings": prompt_warnings,
+                "active_gpu_jobs_count": other_active_count,
+                "quota_warning": quota_warning,
                 "console_url": console_url,
             },
         )
@@ -1318,8 +1688,8 @@ class LoraStudioApp:
         environ: dict[str, Any],
         start_response: StartResponse,
     ) -> Iterable[bytes]:
-        region = self._default_region()
-        raw_jobs = self.gcp.batch_list_jobs(region, page_size=40)
+        default_reg = self._default_region()
+        raw_jobs = self._list_batch_jobs_all_regions(page_size=30)
         items: list[dict[str, Any]] = []
         for job in raw_jobs:
             full_name = str(job.get("name", ""))
@@ -1337,6 +1707,7 @@ class LoraStudioApp:
                     "job_id": job_id,
                     "spec_name": spec_name,
                     "filter_title": f"{ui_meta['level_label']} — {ui_meta['title']}",
+                    "region": _extract_region_from_batch_job(job, default_reg),
                     "mode": labels.get("mode", ""),
                     "state": str(status.get("state", "UNKNOWN")),
                     "create_time": job.get("createTime"),
@@ -1364,7 +1735,12 @@ class LoraStudioApp:
             )
         spec = self._specs_cache[spec_name]
         train_cfg = spec.training
-        batch_job = self.gcp.batch_get_job(train_cfg.gcp_region, job_id)
+        qs = urllib.parse.parse_qs(str(environ.get("QUERY_STRING", "")))
+        region_hint = (qs.get("region") or [""])[0].strip() or None
+        batch_job, resolved_region = self._get_batch_job_with_region(
+            job_id,
+            preferred_region=region_hint if region_hint in ALLOWED_GPU_REGIONS else None,
+        )
         if batch_job is None:
             return self._json_response(
                 environ,
@@ -1385,11 +1761,49 @@ class LoraStudioApp:
         ]
 
         gcs_rel_base = f"{train_cfg.gcs_prefix.strip('/')}/{spec.name}/apply/{job_id}"
-        apply_cfg = self.gcp.gcs_download_json(
-            train_cfg.gcs_bucket, f"{gcs_rel_base}/apply_config.json"
-        )
-        summary = self.gcp.gcs_download_json(
-            train_cfg.gcs_bucket, f"{gcs_rel_base}/outputs/apply_summary.json"
+        other_active_jobs: list[dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            cfg_fut = pool.submit(
+                self.gcp.gcs_download_json,
+                train_cfg.gcs_bucket,
+                f"{gcs_rel_base}/apply_config.json",
+            )
+            sum_fut = pool.submit(
+                self.gcp.gcs_download_json,
+                train_cfg.gcs_bucket,
+                f"{gcs_rel_base}/outputs/apply_summary.json",
+            )
+            active_fut = (
+                pool.submit(self._list_batch_jobs_all_regions, page_size=15)
+                if state in ("QUEUED", "SCHEDULED")
+                else None
+            )
+            apply_cfg = cfg_fut.result()
+            summary = sum_fut.result()
+            if active_fut is not None:
+                try:
+                    raw_all = active_fut.result()
+                    other_active_jobs = [
+                        {
+                            "job_id": j["job_id"],
+                            "spec_name": j["spec_name"],
+                            "filter_title": j["filter_title"],
+                            "state": j["state"],
+                            "region": j["region"],
+                            "create_time": j["create_time"],
+                        }
+                        for j in self._extract_active_apply_jobs(raw_all)
+                        if j["job_id"] != job_id
+                    ]
+                except Exception:  # noqa: BLE001
+                    other_active_jobs = []
+
+        status_info = _diagnose_batch_status(
+            state,
+            events,
+            region=resolved_region,
+            other_active_jobs=other_active_jobs,
+            current_create_time=batch_job.get("createTime"),
         )
 
         signed_records: list[dict[str, Any]] = []
@@ -1459,7 +1873,10 @@ class LoraStudioApp:
                 "job_id": job_id,
                 "spec_name": spec.name,
                 "filter_title": f"{ui_meta['level_label']} — {ui_meta['title']}",
+                "region": resolved_region,
                 "state": state,
+                "status_info": status_info,
+                "other_active_jobs": other_active_jobs,
                 "create_time": batch_job.get("createTime"),
                 "update_time": batch_job.get("updateTime"),
                 "events": events,
@@ -1476,6 +1893,242 @@ class LoraStudioApp:
                 "completed_count": len(signed_records),
                 "records": signed_records,
                 "gallery_url": gallery_url,
+            },
+        )
+
+    def _handle_cancel_job(
+        self,
+        environ: dict[str, Any],
+        start_response: StartResponse,
+        spec_name: str,
+        job_id: str,
+    ) -> Iterable[bytes]:
+        """Cancel/delete an active Cloud Batch job (idempotent on already-finished jobs)."""
+        if spec_name not in self._specs_cache or not SAFE_JOB_RE.match(job_id):
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "Identifiant de filtre ou de job invalide."},
+            )
+        body = self._read_json_body(environ)
+        region_hint = str(body.get("region") or "").strip() or None
+        batch_job, resolved_region = self._get_batch_job_with_region(
+            job_id,
+            preferred_region=region_hint if region_hint in ALLOWED_GPU_REGIONS else None,
+        )
+        if batch_job is None:
+            return self._json_response(
+                environ,
+                start_response,
+                "404 Not Found",
+                {"error": f"Job introuvable : {job_id}"},
+            )
+
+        current_state = str((batch_job.get("status") or {}).get("state", "UNKNOWN"))
+        if current_state in ("SUCCEEDED", "FAILED", "DELETION_IN_PROGRESS"):
+            return self._json_response(
+                environ,
+                start_response,
+                "200 OK",
+                {
+                    "job_id": job_id,
+                    "spec_name": spec_name,
+                    "region": resolved_region,
+                    "state": current_state,
+                    "cancelled": current_state == "DELETION_IN_PROGRESS",
+                },
+            )
+
+        self.gcp.batch_delete_job(resolved_region, job_id)
+        return self._json_response(
+            environ,
+            start_response,
+            "200 OK",
+            {
+                "job_id": job_id,
+                "spec_name": spec_name,
+                "region": resolved_region,
+                "state": "DELETION_IN_PROGRESS",
+                "cancelled": True,
+            },
+        )
+
+    def _handle_retry_job(
+        self,
+        environ: dict[str, Any],
+        start_response: StartResponse,
+        spec_name: str,
+        job_id: str,
+    ) -> Iterable[bytes]:
+        """Retry an apply job (optionally on fallback GPU region) via server-side GCS copy."""
+        if spec_name not in self._specs_cache or not SAFE_JOB_RE.match(job_id):
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "Identifiant de filtre ou de job invalide."},
+            )
+        spec = self._specs_cache[spec_name]
+        train_cfg = spec.training
+        body = self._read_json_body(environ)
+
+        old_rel_base = f"{train_cfg.gcs_prefix.strip('/')}/{spec.name}/apply/{job_id}"
+        old_cfg = self.gcp.gcs_download_json(
+            train_cfg.gcs_bucket, f"{old_rel_base}/apply_config.json"
+        )
+        if not old_cfg or not isinstance(old_cfg.get("items"), list) or not old_cfg["items"]:
+            return self._json_response(
+                environ,
+                start_response,
+                "404 Not Found",
+                {"error": f"Configuration introuvable sur GCS pour le job '{job_id}'."},
+            )
+
+        orig_region_hint = str(old_cfg.get("gcp_region") or train_cfg.gcp_region).strip()
+        orig_job, orig_region = self._get_batch_job_with_region(
+            job_id,
+            preferred_region=orig_region_hint if orig_region_hint in ALLOWED_GPU_REGIONS else None,
+        )
+
+        requested_region = str(body.get("region") or "").strip()
+        if requested_region:
+            if requested_region not in ALLOWED_GPU_REGIONS:
+                return self._json_response(
+                    environ,
+                    start_response,
+                    "400 Bad Request",
+                    {
+                        "error": (
+                            f"Région GPU invalide '{requested_region}'. "
+                            f"Autorisées : {', '.join(ALLOWED_GPU_REGIONS)}."
+                        )
+                    },
+                )
+            target_region = requested_region
+        else:
+            target_region = orig_region
+
+        cancel_original = bool(body.get("cancel_original", True))
+        cancelled_previous = False
+        if cancel_original and orig_job is not None:
+            orig_state = str((orig_job.get("status") or {}).get("state", "UNKNOWN"))
+            if orig_state in ACTIVE_BATCH_STATES:
+                self.gcp.batch_delete_job(orig_region, job_id)
+                cancelled_previous = True
+
+        new_job_id = _sanitize_apply_job_id(spec.name)
+        if new_job_id == job_id:
+            next_ts = (datetime.now(UTC) + timedelta(seconds=1)).strftime("%Y%m%d-%H%M%S")
+            slug = re.sub(r"[^a-z0-9-]+", "-", spec.name.lower()).strip("-")[:28]
+            new_job_id = f"lf-apply-{slug}-{next_ts}"
+
+        new_rel_base = f"{train_cfg.gcs_prefix.strip('/')}/{spec.name}/apply/{new_job_id}"
+        new_mount_base = f"{GCS_MOUNT_ROOT}/{new_rel_base}"
+
+        # Copy all input images server-side in GCS (zero re-upload, preserves Gemini prompts)
+        items_to_copy: list[tuple[str, str]] = []
+        new_items: list[dict[str, str]] = []
+        for raw_item in old_cfg["items"]:
+            filename = Path(str(raw_item.get("filename", "")).replace("\\", "/")).name
+            if not filename:
+                continue
+            items_to_copy.append(
+                (f"{old_rel_base}/inputs/{filename}", f"{new_rel_base}/inputs/{filename}")
+            )
+            new_items.append(
+                {
+                    "filename": filename,
+                    "input_mount_path": f"{new_mount_base}/inputs/{filename}",
+                    "prompt": str(raw_item.get("prompt") or f"{spec.trigger_word}, full shot"),
+                }
+            )
+        if not new_items:
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "Aucune image valide à relancer dans ce lot."},
+            )
+
+        def _copy_one(pair: tuple[str, str]) -> None:
+            self.gcp.gcs_copy_object(train_cfg.gcs_bucket, pair[0], train_cfg.gcs_bucket, pair[1])
+
+        with ThreadPoolExecutor(max_workers=min(4, len(items_to_copy))) as pool:
+            list(pool.map(_copy_one, items_to_copy))
+
+        worker_bytes = self.worker_script_path.read_bytes()
+        self.gcp.gcs_upload_bytes(
+            train_cfg.gcs_bucket,
+            f"{new_rel_base}/worker_apply.py",
+            worker_bytes,
+            content_type="text/x-python",
+        )
+
+        new_cfg = dict(old_cfg)
+        new_cfg["gcp_region"] = target_region
+        new_cfg["output_mount_dir"] = f"{new_mount_base}/outputs"
+        new_cfg["items"] = new_items
+        new_cfg["retried_from"] = job_id
+        self.gcp.gcs_upload_bytes(
+            train_cfg.gcs_bucket,
+            f"{new_rel_base}/apply_config.json",
+            json.dumps(new_cfg, indent=2).encode("utf-8"),
+            content_type="application/json",
+        )
+
+        # Artifact Registry worker image always lives in spec.training.gcp_region (europe-west4)
+        image_uri = worker_image_uri(
+            self.gcp.project_id,
+            train_cfg.gcp_region,
+            train_cfg.artifact_registry_repo,
+            self.image_tag,
+        )
+        duration = min(DEFAULT_APPLY_DURATION_SECONDS, train_cfg.max_run_duration_seconds)
+        mode = str(new_cfg.get("mode") or "controlnet_canny")
+        batch_spec = build_apply_batch_job_spec(
+            spec,
+            image_uri=image_uri,
+            worker_script_mount_path=f"{new_mount_base}/worker_apply.py",
+            config_mount_path=f"{new_mount_base}/apply_config.json",
+            max_run_duration_seconds=duration,
+            labels={
+                "app": "lora-factory",
+                "filter": spec.name,
+                "mode": mode,
+                "region": target_region,
+                "source": "web-ui",
+            },
+        )
+        self.gcp.gcs_upload_bytes(
+            train_cfg.gcs_bucket,
+            f"{new_rel_base}/batch_job.json",
+            json.dumps(batch_spec, indent=2).encode("utf-8"),
+            content_type="application/json",
+        )
+
+        submitted_job = self.gcp.batch_submit_job(target_region, new_job_id, batch_spec)
+        state = str((submitted_job.get("status") or {}).get("state") or "QUEUED")
+        ui_meta = _default_filter_ui_meta(spec)
+        console_url = (
+            f"https://console.cloud.google.com/storage/browser/{train_cfg.gcs_bucket}/"
+            f"{new_rel_base}/outputs"
+        )
+        return self._json_response(
+            environ,
+            start_response,
+            "202 Accepted",
+            {
+                "job_id": new_job_id,
+                "previous_job_id": job_id,
+                "cancelled_previous": cancelled_previous,
+                "spec_name": spec.name,
+                "filter_title": f"{ui_meta['level_label']} — {ui_meta['title']}",
+                "region": target_region,
+                "mode": mode,
+                "state": state,
+                "input_count": len(new_items),
+                "console_url": console_url,
             },
         )
 
@@ -1574,7 +2227,7 @@ class LoraStudioApp:
                     environ,
                     start_response,
                     "200 OK",
-                    {"status": "ok", "service": "lora-factory-web-api", "version": "2.1.0"},
+                    {"status": "ok", "service": "lora-factory-web-api", "version": "2.2.0"},
                 )
 
             if method == "GET" and path == "/api/media":
@@ -1617,6 +2270,10 @@ class LoraStudioApp:
                     return self._handle_reuse_input(environ, start_response, spec_name, job_id)
                 if method == "POST" and action == "submit":
                     return self._handle_submit_job(environ, start_response, spec_name, job_id)
+                if method == "POST" and action == "cancel":
+                    return self._handle_cancel_job(environ, start_response, spec_name, job_id)
+                if method == "POST" and action == "retry":
+                    return self._handle_retry_job(environ, start_response, spec_name, job_id)
 
             return self._json_response(
                 environ, start_response, "404 Not Found", {"error": f"Route inconnue : {path}"}

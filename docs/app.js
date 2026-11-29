@@ -13,14 +13,21 @@ const STATE_META = {
   QUEUED: { label: "En file d'attente", cls: "badge-info", pct: 22 },
   SCHEDULED: { label: "Démarrage VM GPU L4 Spot...", cls: "badge-warn", pct: 42 },
   RUNNING: { label: "Stylisation GPU en cours...", cls: "badge-info", pct: 70 },
+  DELETION_IN_PROGRESS: { label: "Annulation en cours...", cls: "badge-warn", pct: 100 },
+  CANCELLED: { label: "Annulé", cls: "badge-muted", pct: 100 },
   SUCCEEDED: { label: "Terminé", cls: "badge-ok", pct: 100 },
   FAILED: { label: "Échec", cls: "badge-err", pct: 100 },
 };
+
+const ACTIVE_STATES = new Set(["QUEUED", "SCHEDULED", "RUNNING"]);
+const POLLING_STATES = new Set(["QUEUED", "SCHEDULED", "RUNNING", "DELETION_IN_PROGRESS"]);
 
 const state = {
   apiUrl: "",
   token: "",
   filters: [],
+  availableRegions: [],
+  maxConcurrentGpus: 1,
   maxImages: 12,
   maxUploadMb: 15,
   selectedFilterName: "",
@@ -44,7 +51,9 @@ const state = {
   selectedIds: new Set(),
   visibleItemsIndex: [], // flat ordered list of currently visible items (for Lightbox & ZIP)
   lightboxIdx: -1,
-  trackedJob: null, // { specName, jobId, completedCount }
+  preparingBanner: null, // transient upload/submit banner while preparing a new lot
+  trackedJobs: new Map(), // jobId -> { specName, jobId, region, filterTitle, state, completedCount, expectedCount, statusInfo, pollError, busyAction }
+  openTechDetails: new Set(), // jobIds whose <details> technical box is expanded
   pollTimer: null,
   isLaunching: false,
 };
@@ -192,7 +201,9 @@ async function apiFetch(path, options = {}) {
   }
   if (!resp.ok) {
     const msg = (data && data.error) || `Erreur HTTP ${resp.status}`;
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.status = resp.status;
+    throw err;
   }
   return data;
 }
@@ -234,22 +245,19 @@ async function connectAndLoad(apiUrl, token) {
     localStorage.setItem(STORAGE_KEYS.token, state.token);
 
     state.filters = filtersData.filters || [];
+    state.availableRegions = filtersData.available_regions || [];
+    state.maxConcurrentGpus = filtersData.max_concurrent_gpus || 1;
     state.maxImages = filtersData.max_images_per_job || 12;
     state.maxUploadMb = filtersData.max_upload_mb || 15;
 
     setConnectedUi(true);
+    renderRegionOptions();
     renderFilters();
     if (state.filters.length) {
       selectFilter(state.filters[0].name);
     }
     updateQueueUi();
     applyGalleryPayload(galleryData);
-
-    // Auto-track any running Cloud Batch job on page load
-    if (galleryData.active_jobs && galleryData.active_jobs.length) {
-      const running = galleryData.active_jobs[0];
-      startTrackingJob(running.spec_name, running.job_id);
-    }
   } catch (err) {
     setConnectedUi(false);
     showAlert(`Impossible de joindre l'API : ${err.message}`, "err");
@@ -264,6 +272,25 @@ async function connectAndLoad(apiUrl, token) {
  * ------------------------------------------------------------------------- */
 function getSelectedFilter() {
   return state.filters.find((f) => f.name === state.selectedFilterName) || null;
+}
+
+function renderRegionOptions() {
+  const select = $("region-select");
+  if (!select || !state.availableRegions.length) return;
+  const previous = select.value;
+  select.innerHTML = "";
+  for (const reg of state.availableRegions) {
+    const opt = document.createElement("option");
+    opt.value = reg.id;
+    opt.textContent = reg.label || reg.id;
+    if (reg.is_default && !previous) {
+      opt.selected = true;
+    }
+    select.appendChild(opt);
+  }
+  if (previous && state.availableRegions.some((r) => r.id === previous)) {
+    select.value = previous;
+  }
 }
 
 function renderFilters() {
@@ -542,26 +569,439 @@ function updateLaunchSummary() {
 }
 
 /* -------------------------------------------------------------------------
- * Active GPU Job Banner & Launch Pipeline
+ * Active GPU Jobs Stack (multi-jobs, quota awareness, cancel & region retry)
  * ------------------------------------------------------------------------- */
-function setBanner(visible, { badgeText = "", badgeCls = "badge-info", label = "", pct = 0, detail = "", closable = false } = {}) {
-  const banner = $("active-job-banner");
-  banner.classList.toggle("hidden", !visible);
-  if (!visible) return;
-  const b = $("active-job-badge");
-  b.textContent = badgeText;
-  b.className = `badge ${badgeCls}`;
-  $("active-job-label").textContent = label;
-  $("active-job-pct").textContent = pct ? `${Math.round(pct)}%` : "";
-  $("active-job-fill").style.width = `${Math.max(4, Math.min(100, pct))}%`;
-  $("active-job-detail").textContent = detail;
-  $("dismiss-banner-btn").classList.toggle("hidden", !closable);
+function severityToClasses(severity) {
+  switch (severity) {
+    case "ok":
+      return { badge: "badge-ok", banner: "progress-banner-ok", fill: "progress-fill-ok" };
+    case "warn":
+      return { badge: "badge-warn", banner: "progress-banner-warn", fill: "progress-fill-warn" };
+    case "err":
+      return { badge: "badge-err", banner: "progress-banner-err", fill: "progress-fill-err" };
+    case "muted":
+      return { badge: "badge-muted", banner: "", fill: "" };
+    default:
+      return { badge: "badge-info", banner: "", fill: "" };
+  }
+}
+
+function countActiveGpuJobs() {
+  let count = 0;
+  for (const job of state.trackedJobs.values()) {
+    if (ACTIVE_STATES.has(job.state)) count += 1;
+  }
+  return count;
+}
+
+function updateGpuBusyNotice() {
+  const el = $("gpu-busy-notice");
+  if (!el) return;
+  const activeCount = countActiveGpuJobs();
+  if (activeCount >= state.maxConcurrentGpus) {
+    const plural = activeCount > 1 ? "traitements GPU déjà actifs" : "traitement GPU déjà en cours";
+    el.textContent =
+      `Info quota (${state.maxConcurrentGpus} GPU L4 simultané) : ${activeCount} ${plural}. ` +
+      "Tu peux quand même lancer un autre lot maintenant — il restera en file d'attente et démarrera automatiquement juste après.";
+    el.classList.remove("hidden");
+  } else {
+    el.classList.add("hidden");
+    el.textContent = "";
+  }
+}
+
+function setPreparingBanner(banner) {
+  state.preparingBanner = banner;
+  renderActiveJobsStack();
 }
 
 function stopPolling() {
   if (state.pollTimer !== null) {
     clearInterval(state.pollTimer);
     state.pollTimer = null;
+  }
+}
+
+function ensurePolling() {
+  let hasPollable = false;
+  for (const job of state.trackedJobs.values()) {
+    if (POLLING_STATES.has(job.state)) {
+      hasPollable = true;
+      break;
+    }
+  }
+  if (hasPollable && state.pollTimer === null) {
+    state.pollTimer = setInterval(pollTrackedJobs, 8000);
+  } else if (!hasPollable && state.pollTimer !== null) {
+    stopPolling();
+  }
+}
+
+function fallbackStatusInfo(job) {
+  const meta = stateMeta(job.state);
+  const sev =
+    meta.cls === "badge-ok"
+      ? "ok"
+      : meta.cls === "badge-err"
+        ? "err"
+        : meta.cls === "badge-warn"
+          ? "warn"
+          : meta.cls === "badge-muted"
+            ? "muted"
+            : "info";
+  return {
+    code: String(job.state || "unknown").toLowerCase(),
+    severity: sev,
+    badge_label: meta.label,
+    summary:
+      job.state === "CANCELLED"
+        ? "Ce lot a été annulé sur Cloud Batch."
+        : "Suivi du traitement GPU L4 Spot...",
+    hint: "",
+    raw_detail: null,
+    can_cancel: ACTIVE_STATES.has(job.state),
+    can_retry: job.state === "FAILED",
+    suggest_fallback_region: null,
+  };
+}
+
+function buildProgressCard({
+  badgeText,
+  severity = "info",
+  label,
+  region = "",
+  pct = 0,
+  summary = "",
+  hint = "",
+  rawDetail = "",
+  jobId = "",
+  actions = [],
+}) {
+  const cls = severityToClasses(severity);
+  const card = document.createElement("div");
+  card.className = `card progress-banner ${cls.banner}`.trim();
+
+  const head = document.createElement("div");
+  head.className = "progress-head";
+
+  const left = document.createElement("div");
+  left.className = "row-gap";
+  const badge = document.createElement("span");
+  badge.className = `badge ${cls.badge}`;
+  badge.textContent = badgeText;
+  const strong = document.createElement("strong");
+  strong.textContent = label;
+  left.append(badge, strong);
+  if (region) {
+    const regPill = document.createElement("span");
+    regPill.className = "region-pill";
+    regPill.textContent = region;
+    left.appendChild(regPill);
+  }
+
+  const right = document.createElement("div");
+  right.className = "row-gap";
+  if (pct) {
+    const pctEl = document.createElement("span");
+    pctEl.className = "hint";
+    pctEl.textContent = `${Math.round(pct)}%`;
+    right.appendChild(pctEl);
+  }
+  for (const act of actions) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `btn ${act.cls || "btn-ghost"} btn-xs`;
+    btn.textContent = act.label;
+    if (act.title) btn.title = act.title;
+    btn.disabled = Boolean(act.disabled);
+    btn.addEventListener("click", act.onClick);
+    right.appendChild(btn);
+  }
+
+  head.append(left, right);
+  card.appendChild(head);
+
+  const track = document.createElement("div");
+  track.className = "progress-track";
+  const fill = document.createElement("div");
+  fill.className = `progress-fill ${cls.fill}`.trim();
+  fill.style.width = `${Math.max(4, Math.min(100, pct || 10))}%`;
+  track.appendChild(fill);
+  card.appendChild(track);
+
+  if (summary) {
+    const sumEl = document.createElement("div");
+    sumEl.className = "progress-summary";
+    sumEl.textContent = summary;
+    card.appendChild(sumEl);
+  }
+  if (hint) {
+    const hintEl = document.createElement("div");
+    hintEl.className = "progress-hint";
+    hintEl.textContent = hint;
+    card.appendChild(hintEl);
+  }
+  if (rawDetail) {
+    const det = document.createElement("details");
+    det.className = "tech-detail";
+    if (jobId && state.openTechDetails.has(jobId)) {
+      det.open = true;
+    }
+    det.addEventListener("toggle", () => {
+      if (!jobId) return;
+      if (det.open) state.openTechDetails.add(jobId);
+      else state.openTechDetails.delete(jobId);
+    });
+    const sum = document.createElement("summary");
+    sum.textContent = "Détail technique Cloud Batch";
+    const code = document.createElement("code");
+    code.textContent = rawDetail;
+    det.append(sum, code);
+    card.appendChild(det);
+  }
+
+  return card;
+}
+
+function renderActiveJobsStack() {
+  const stack = $("active-jobs-stack");
+  if (!stack) return;
+  stack.innerHTML = "";
+
+  const jobs = [...state.trackedJobs.values()];
+  const rank = (st) => {
+    if (st === "RUNNING") return 0;
+    if (st === "SCHEDULED") return 1;
+    if (st === "QUEUED") return 2;
+    if (st === "DELETION_IN_PROGRESS") return 3;
+    if (st === "FAILED") return 4;
+    return 5;
+  };
+  jobs.sort((a, b) => rank(a.state) - rank(b.state) || String(b.jobId).localeCompare(String(a.jobId)));
+
+  if (state.preparingBanner) {
+    const pb = state.preparingBanner;
+    stack.appendChild(
+      buildProgressCard({
+        badgeText: pb.badgeText,
+        severity: pb.severity || "info",
+        label: pb.label,
+        pct: pb.pct,
+        summary: pb.summary || "",
+      }),
+    );
+  }
+
+  for (const job of jobs) {
+    const info = job.statusInfo || fallbackStatusInfo(job);
+    const meta = stateMeta(job.state);
+    const done = job.completedCount || 0;
+    const expected = job.expectedCount || 0;
+
+    let pct = meta.pct;
+    if (job.state === "RUNNING" && expected > 0 && done > 0) {
+      pct = 65 + (done / expected) * 32;
+    } else if (info.code === "waiting_quota") {
+      pct = 26;
+    }
+
+    let label = `${job.filterTitle || job.specName} — ${done}/${expected || "?"} image(s) prête(s)`;
+    if (job.state === "SUCCEEDED") {
+      label = `${job.filterTitle || job.specName} — ${done} image(s) ajoutée(s) à ta galerie !`;
+    } else if (job.state === "CANCELLED") {
+      label = `${job.filterTitle || job.specName} — lot annulé`;
+    } else if (job.state === "FAILED") {
+      label = `${job.filterTitle || job.specName} — traitement interrompu`;
+    }
+
+    const actions = [];
+    const busy = Boolean(job.busyAction);
+
+    if (info.suggest_fallback_region) {
+      const targetReg = info.suggest_fallback_region;
+      actions.push({
+        label: job.busyAction === "retry" ? "Basculement..." : `Basculer sur ${targetReg}`,
+        cls: "btn-warn",
+        disabled: busy,
+        title: `Annule l'attente actuelle et relance sans ré-upload sur ${targetReg}`,
+        onClick: () => retryTrackedJob(job.jobId, targetReg),
+      });
+    } else if (info.can_retry) {
+      actions.push({
+        label: job.busyAction === "retry" ? "Relance..." : "Relancer",
+        cls: "btn-ghost",
+        disabled: busy,
+        title: "Relancer ce lot sans ré-uploader les images",
+        onClick: () => retryTrackedJob(job.jobId, job.region),
+      });
+    }
+
+    if (info.can_cancel) {
+      actions.push({
+        label: job.busyAction === "cancel" ? "Annulation..." : "Annuler",
+        cls: "btn-subtle",
+        disabled: busy,
+        title: "Annuler ce traitement Cloud Batch",
+        onClick: () => cancelTrackedJob(job.jobId),
+      });
+    }
+
+    if (!POLLING_STATES.has(job.state)) {
+      actions.push({
+        label: "Fermer",
+        cls: "btn-ghost",
+        onClick: () => {
+          state.trackedJobs.delete(job.jobId);
+          state.openTechDetails.delete(job.jobId);
+          renderActiveJobsStack();
+        },
+      });
+    }
+
+    stack.appendChild(
+      buildProgressCard({
+        badgeText: info.badge_label || meta.label,
+        severity: info.severity || "info",
+        label,
+        region: job.region || "",
+        pct,
+        summary: job.pollError ? `Reconnexion au suivi (${job.pollError})...` : info.summary || "",
+        hint: job.pollError ? "" : info.hint || "",
+        rawDetail: info.raw_detail || "",
+        jobId: job.jobId,
+        actions,
+      }),
+    );
+  }
+
+  const hasAny = Boolean(state.preparingBanner) || jobs.length > 0;
+  stack.classList.toggle("hidden", !hasAny);
+  updateGpuBusyNotice();
+}
+
+function trackJob({
+  specName,
+  jobId,
+  region = "",
+  filterTitle = "",
+  state: jobState = "QUEUED",
+  expectedCount = 0,
+  statusInfo = null,
+}) {
+  const existing = state.trackedJobs.get(jobId);
+  if (existing) {
+    if (region) existing.region = region;
+    if (filterTitle) existing.filterTitle = filterTitle;
+    if (expectedCount) existing.expectedCount = expectedCount;
+    if (statusInfo && !existing.statusInfo) existing.statusInfo = statusInfo;
+  } else {
+    state.trackedJobs.set(jobId, {
+      specName,
+      jobId,
+      region,
+      filterTitle: filterTitle || specName,
+      state: jobState,
+      completedCount: 0,
+      expectedCount,
+      statusInfo,
+      pollError: null,
+      busyAction: null,
+    });
+  }
+  renderActiveJobsStack();
+  ensurePolling();
+}
+
+function syncActiveJobsFromGallery(activeJobsList) {
+  let addedNew = false;
+  for (const active of activeJobsList || []) {
+    if (!active || !active.job_id || !active.spec_name) continue;
+    const isNew = !state.trackedJobs.has(active.job_id);
+    trackJob({
+      specName: active.spec_name,
+      jobId: active.job_id,
+      region: active.region || "",
+      filterTitle: active.filter_title || active.spec_name,
+      state: active.state || "QUEUED",
+      statusInfo: active.status_info || null,
+    });
+    if (isNew) addedNew = true;
+  }
+  if (addedNew) {
+    pollTrackedJobs();
+  }
+}
+
+async function cancelTrackedJob(jobId) {
+  const job = state.trackedJobs.get(jobId);
+  if (!job) return;
+  const ok = window.confirm(
+    `Annuler le traitement « ${job.filterTitle || job.specName} » (${job.jobId}) ?`,
+  );
+  if (!ok) return;
+
+  clearAlert();
+  job.busyAction = "cancel";
+  renderActiveJobsStack();
+  try {
+    const res = await apiFetch(
+      `/api/jobs/${encodeURIComponent(job.specName)}/${encodeURIComponent(job.jobId)}/cancel`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ region: job.region || undefined }),
+      },
+    );
+    job.state = res.state || "DELETION_IN_PROGRESS";
+    job.statusInfo = fallbackStatusInfo(job);
+    job.busyAction = null;
+    renderActiveJobsStack();
+    ensurePolling();
+  } catch (err) {
+    job.busyAction = null;
+    showAlert(`Impossible d'annuler le job : ${err.message}`, "err");
+    renderActiveJobsStack();
+  }
+}
+
+async function retryTrackedJob(jobId, targetRegion) {
+  const job = state.trackedJobs.get(jobId);
+  if (!job) return;
+
+  clearAlert();
+  job.busyAction = "retry";
+  renderActiveJobsStack();
+  try {
+    const res = await apiFetch(
+      `/api/jobs/${encodeURIComponent(job.specName)}/${encodeURIComponent(job.jobId)}/retry`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          region: targetRegion || job.region || undefined,
+          cancel_original: true,
+        }),
+      },
+    );
+    state.trackedJobs.delete(jobId);
+    state.openTechDetails.delete(jobId);
+    trackJob({
+      specName: res.spec_name,
+      jobId: res.job_id,
+      region: res.region,
+      filterTitle: res.filter_title || job.filterTitle,
+      state: res.state || "QUEUED",
+      expectedCount: res.input_count || job.expectedCount,
+    });
+    showAlert(
+      `Lot relancé sur ${res.region} (${res.input_count} image(s) réutilisées sans ré-upload).`,
+      "ok",
+    );
+    pollTrackedJobs();
+  } catch (err) {
+    job.busyAction = null;
+    showAlert(`Impossible de relancer le lot : ${err.message}`, "err");
+    renderActiveJobsStack();
   }
 }
 
@@ -580,13 +1020,12 @@ async function launchJob() {
 
   state.isLaunching = true;
   updateLaunchSummary();
-  stopPolling();
 
   try {
-    setBanner(true, {
+    setPreparingBanner({
       badgeText: "Préparation",
-      badgeCls: "badge-info",
-      label: "Préparation du lot sur GCS...",
+      severity: "info",
+      label: `${f.level_label} (${f.title}) — préparation du lot sur GCS...`,
       pct: 6,
     });
     const created = await apiFetch("/api/jobs", {
@@ -600,15 +1039,15 @@ async function launchJob() {
     for (let i = 0; i < state.queue.length; i++) {
       const item = state.queue[i];
       const pct = 8 + ((i + 1) / state.queue.length) * 14;
-      setBanner(true, {
+      setPreparingBanner({
         badgeText: "Envoi",
-        badgeCls: "badge-info",
+        severity: "info",
         label:
           item.kind === "reuse"
             ? `Copie GCS de l'originale (${i + 1}/${state.queue.length})...`
             : `Envoi des images (${i + 1}/${state.queue.length})...`,
         pct,
-        detail: item.name,
+        summary: item.name,
       });
 
       if (item.kind === "reuse") {
@@ -638,6 +1077,9 @@ async function launchJob() {
       }
     }
 
+    const regionSelect = $("region-select");
+    const chosenRegion = regionSelect ? regionSelect.value : "";
+
     const payload = {
       mode: state.selectedMode,
       strengths,
@@ -652,17 +1094,18 @@ async function launchJob() {
       negative_prompt: $("neg-prompt-input").value.trim(),
       seed: Number($("seed-input").value),
       lora_gcs_uri: $("checkpoint-select").value,
+      gcp_region: chosenRegion || undefined,
     };
 
-    setBanner(true, {
+    setPreparingBanner({
       badgeText: "Lancement",
-      badgeCls: "badge-info",
+      severity: "info",
       label:
         payload.auto_prompt && !payload.prompt_override
-          ? "Analyse Gemini Vision & démarrage GPU L4 Spot..."
-          : "Démarrage du job Cloud Batch L4 Spot...",
+          ? "Analyse Gemini Vision & soumission Cloud Batch L4 Spot..."
+          : "Soumission du job Cloud Batch L4 Spot...",
       pct: 24,
-      detail: `${f.level_label} (${f.title})`,
+      summary: `${f.level_label} (${f.title})${chosenRegion ? ` • ${chosenRegion}` : ""}`,
     });
 
     const submitted = await apiFetch(
@@ -674,93 +1117,80 @@ async function launchJob() {
       },
     );
 
+    const warnings = [];
+    if (submitted.quota_warning) warnings.push(submitted.quota_warning);
     if (submitted.prompt_warnings && submitted.prompt_warnings.length) {
-      showAlert(`Avertissement auto-prompt : ${submitted.prompt_warnings.join(" | ")}`, "warn");
+      warnings.push(`Avertissement auto-prompt : ${submitted.prompt_warnings.join(" | ")}`);
+    }
+    if (warnings.length) {
+      showAlert(warnings.join(" — "), "warn");
     }
 
     clearQueue();
-    startTrackingJob(specName, jobId);
+    setPreparingBanner(null);
+    trackJob({
+      specName,
+      jobId,
+      region: submitted.region || chosenRegion,
+      filterTitle: submitted.filter_title || `${f.level_label} — ${f.title}`,
+      state: submitted.state || "QUEUED",
+      expectedCount: submitted.input_count || 0,
+    });
+    pollTrackedJobs();
   } catch (err) {
     showAlert(`Échec du lancement : ${err.message}`, "err");
-    setBanner(false);
+    setPreparingBanner(null);
   } finally {
     state.isLaunching = false;
     updateLaunchSummary();
   }
 }
 
-function startTrackingJob(specName, jobId) {
-  stopPolling();
-  state.trackedJob = { specName, jobId, completedCount: 0 };
-  pollTrackedJob();
-  state.pollTimer = setInterval(pollTrackedJob, 8000);
-}
+async function pollTrackedJobs() {
+  const toPoll = [...state.trackedJobs.values()].filter((j) => POLLING_STATES.has(j.state));
+  if (!toPoll.length) {
+    stopPolling();
+    return;
+  }
 
-async function pollTrackedJob() {
-  if (!state.trackedJob) return;
-  const { specName, jobId } = state.trackedJob;
-  try {
-    const data = await apiFetch(
-      `/api/jobs/${encodeURIComponent(specName)}/${encodeURIComponent(jobId)}`,
-    );
-    const meta = stateMeta(data.state);
-    const expected = (data.config && data.config.expected_count) || 0;
-    const done = data.completed_count || 0;
+  let shouldRefreshGallery = false;
+  await Promise.all(
+    toPoll.map(async (job) => {
+      try {
+        const regQ = job.region ? `?region=${encodeURIComponent(job.region)}` : "";
+        const data = await apiFetch(
+          `/api/jobs/${encodeURIComponent(job.specName)}/${encodeURIComponent(job.jobId)}${regQ}`,
+        );
+        const prevState = job.state;
+        const done = data.completed_count || 0;
+        const expected = (data.config && data.config.expected_count) || job.expectedCount || 0;
 
-    // Refresh gallery progressively whenever new stylized images arrive
-    if (done > state.trackedJob.completedCount) {
-      state.trackedJob.completedCount = done;
-      await refreshGallery(false);
-    }
-
-    if (["QUEUED", "SCHEDULED", "RUNNING"].includes(data.state)) {
-      let pct = meta.pct;
-      if (data.state === "RUNNING" && expected > 0 && done > 0) {
-        pct = 65 + (done / expected) * 32;
+        if (done > job.completedCount || (data.state === "SUCCEEDED" && prevState !== "SUCCEEDED")) {
+          shouldRefreshGallery = true;
+        }
+        job.completedCount = done;
+        job.expectedCount = expected;
+        job.state = data.state || job.state;
+        job.region = data.region || job.region;
+        job.filterTitle = data.filter_title || job.filterTitle;
+        job.statusInfo = data.status_info || fallbackStatusInfo(job);
+        job.pollError = null;
+      } catch (err) {
+        if (err && err.status === 404 && job.state === "DELETION_IN_PROGRESS") {
+          job.state = "CANCELLED";
+          job.statusInfo = fallbackStatusInfo(job);
+          job.pollError = null;
+        } else {
+          job.pollError = err.message || "Erreur réseau";
+        }
       }
-      const lastEv = (data.events || []).slice(-1)[0];
-      setBanner(true, {
-        badgeText: meta.label,
-        badgeCls: meta.cls,
-        label: `${data.filter_title || specName} — ${done}/${expected || "?"} image(s) prête(s)`,
-        pct,
-        detail: lastEv
-          ? lastEv.description
-          : "Les images apparaîtront automatiquement dans la galerie ci-dessous.",
-      });
-    } else if (data.state === "SUCCEEDED") {
-      stopPolling();
-      await refreshGallery(false);
-      setBanner(true, {
-        badgeText: "Terminé",
-        badgeCls: "badge-ok",
-        label: `Traitement terminé — ${done} image(s) ajoutée(s) à ta galerie !`,
-        pct: 100,
-        detail: `${data.filter_title || specName}`,
-        closable: true,
-      });
-    } else if (data.state === "FAILED") {
-      stopPolling();
-      const lastEv = (data.events || []).slice(-1)[0];
-      setBanner(true, {
-        badgeText: "Échec",
-        badgeCls: "badge-err",
-        label: `Le traitement GPU a échoué (${jobId})`,
-        pct: 100,
-        detail: lastEv ? lastEv.description : "Consulte Cloud Logging sur amazonia-sim.",
-        closable: true,
-      });
-    }
-  } catch (err) {
-    // Non-fatal during polling
-    setBanner(true, {
-      badgeText: "Suivi",
-      badgeCls: "badge-warn",
-      label: `Reconnexion au suivi du job ${jobId}...`,
-      pct: 50,
-      detail: err.message,
-      closable: true,
-    });
+    }),
+  );
+
+  renderActiveJobsStack();
+  ensurePolling();
+  if (shouldRefreshGallery) {
+    await refreshGallery(false);
   }
 }
 
@@ -800,6 +1230,7 @@ function applyGalleryPayload(payload) {
   );
   $("gallery-stats").textContent = `${visOrig} originale(s) • ${visVars} image(s) filtrée(s)`;
   $("show-hidden-label").textContent = `Masquées (${stats.hidden_total_count || 0})`;
+  syncActiveJobsFromGallery(state.gallery.active_jobs || []);
   renderGallery();
 }
 
@@ -1292,13 +1723,15 @@ function init() {
 
   $("disconnect-btn").addEventListener("click", () => {
     stopPolling();
+    state.trackedJobs.clear();
+    state.openTechDetails.clear();
+    state.preparingBanner = null;
+    renderActiveJobsStack();
     localStorage.removeItem(STORAGE_KEYS.token);
     state.token = "";
     $("api-token-input").value = "";
     setConnectedUi(false);
   });
-
-  $("dismiss-banner-btn").addEventListener("click", () => setBanner(false));
 
   // Dropzone
   const dz = $("dropzone");

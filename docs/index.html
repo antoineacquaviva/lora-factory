@@ -57,23 +57,8 @@
     </section>
 
     <main id="studio-main" class="studio-stack hidden">
-      <!-- Bandeau discret visible uniquement si un traitement GPU est en cours -->
-      <section id="active-job-banner" class="card progress-banner hidden">
-        <div class="progress-head">
-          <div class="row-gap">
-            <span id="active-job-badge" class="badge badge-info">En cours</span>
-            <strong id="active-job-label">Traitement GPU en cours...</strong>
-          </div>
-          <div class="row-gap">
-            <span id="active-job-pct" class="hint"></span>
-            <button id="dismiss-banner-btn" type="button" class="btn btn-ghost btn-xs hidden">Fermer</button>
-          </div>
-        </div>
-        <div class="progress-track">
-          <div id="active-job-fill" class="progress-fill" style="width: 10%"></div>
-        </div>
-        <div id="active-job-detail" class="hint"></div>
-      </section>
+      <!-- Pile des traitements GPU actifs / récents (affiche tous les lots en parallèle) -->
+      <section id="active-jobs-stack" class="jobs-stack hidden" aria-live="polite"></section>
 
       <!-- BLOC 1 : Appliquer un filtre (pliable) -->
       <details id="apply-panel" class="card panel-collapsible" open>
@@ -177,6 +162,14 @@
               </label>
 
               <label class="field">
+                <span>Région GPU L4 Spot (<code>gcp_region</code>)</span>
+                <select id="region-select">
+                  <option value="europe-west4">europe-west4 (Pays-Bas — 3 zones L4, défaut)</option>
+                  <option value="europe-west1">europe-west1 (Belgique — 2 zones L4, secours)</option>
+                </select>
+              </label>
+
+              <label class="field">
                 <span>Étapes de débruitage (<code>steps</code>)</span>
                 <input id="steps-input" type="number" min="10" max="60" step="1" value="30" />
               </label>
@@ -215,6 +208,8 @@
               </label>
             </div>
           </details>
+
+          <div id="gpu-busy-notice" class="alert alert-warn launch-notice hidden" role="status"></div>
 
           <div class="launch-bar">
             <div class="launch-info">

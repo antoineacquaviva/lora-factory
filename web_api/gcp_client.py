@@ -194,3 +194,19 @@ class GcpRestClient:
         jobs = list(data.get("jobs", []))
         jobs.sort(key=lambda j: str(j.get("createTime", "")), reverse=True)
         return jobs
+
+    def batch_delete_job(self, region: str, job_id: str) -> dict[str, Any]:
+        """Cancel/delete a Cloud Batch job; returns {} if already absent (404)."""
+        url = (
+            f"{BATCH_API_BASE}/projects/{self.project_id}/locations/{region}/jobs/"
+            f"{urllib.parse.quote(job_id, safe='')}"
+        )
+        resp = self._session.delete(url, timeout=30)
+        if resp.status_code == 404:
+            return {}
+        if resp.status_code >= 400:
+            raise GcpRestError(
+                f"Cloud Batch delete failed ({resp.status_code}): {resp.text[:300]}",
+                status_code=resp.status_code,
+            )
+        return dict(resp.json()) if resp.text.strip() else {}

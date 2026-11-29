@@ -300,13 +300,31 @@ h2 {
   font-size: 0.96rem;
 }
 
-/* Progress Banner */
+/* Progress Banner Stack (multi-jobs) */
+.jobs-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .progress-banner {
   border-color: rgba(56, 189, 248, 0.45);
-  background: rgba(15, 23, 42, 0.9);
+  background: rgba(15, 23, 42, 0.92);
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.progress-banner-warn {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.progress-banner-ok {
+  border-color: rgba(34, 197, 94, 0.45);
+}
+
+.progress-banner-err {
+  border-color: rgba(239, 68, 68, 0.5);
 }
 
 .progress-head {
@@ -328,6 +346,81 @@ h2 {
   height: 100%;
   background: linear-gradient(90deg, #0284c7, #38bdf8);
   transition: width 0.35s ease;
+}
+
+.progress-fill-warn {
+  background: linear-gradient(90deg, #d97706, #fbbf24);
+}
+
+.progress-fill-ok {
+  background: linear-gradient(90deg, #16a34a, #4ade80);
+}
+
+.progress-fill-err {
+  background: linear-gradient(90deg, #dc2626, #f87171);
+}
+
+.region-pill {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #1e293b;
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+
+.progress-summary {
+  font-size: 0.87rem;
+  color: #e2e8f0;
+}
+
+.progress-hint {
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.tech-detail {
+  margin-top: 2px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.tech-detail summary {
+  cursor: pointer;
+  user-select: none;
+  color: var(--muted);
+}
+
+.tech-detail summary:hover {
+  color: var(--text);
+}
+
+.tech-detail code {
+  display: block;
+  margin-top: 6px;
+  padding: 8px 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.75rem;
+  color: #cbd5e1;
+  border: 1px solid var(--border);
+}
+
+.btn-warn {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+}
+
+.btn-warn:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.3);
+}
+
+.launch-notice {
+  margin-top: 14px;
+  margin-bottom: 0;
+  font-size: 0.85rem;
 }
 
 /* Forms */
