@@ -50,6 +50,19 @@ class FakeGcpRestClient:
         self.objects[(bucket, object_name)] = (data, content_type)
         return {"name": object_name, "size": str(len(data))}
 
+    def gcs_copy_object(
+        self,
+        src_bucket: str,
+        src_object: str,
+        dst_bucket: str,
+        dst_object: str,
+    ) -> dict[str, Any]:
+        found = self.objects.get((src_bucket, src_object))
+        if found is None:
+            raise KeyError(f"Source object missing: {src_bucket}/{src_object}")
+        self.objects[(dst_bucket, dst_object)] = found
+        return {"name": dst_object, "size": str(len(found[0]))}
+
     def gcs_download_bytes(self, bucket: str, object_name: str) -> tuple[bytes, str] | None:
         return self.objects.get((bucket, object_name))
 
@@ -142,7 +155,6 @@ def _sample_png_bytes() -> bytes:
 
 def _make_app() -> tuple[LoraStudioApp, FakeGcpRestClient]:
     gcp = FakeGcpRestClient()
-    # Seed both Niveau 1 (amazonia_tribal) and Niveau 2 (amazonia_tribal_graphic) LoRAs
     gcp.seed_object(
         "amazonia-sim-runs",
         "lora-factory/amazonia_tribal/lf-train-amazonia-tribal-20261128-133809/"
@@ -181,12 +193,10 @@ def _make_app() -> tuple[LoraStudioApp, FakeGcpRestClient]:
 def test_auth_cors_and_filters_discovery() -> None:
     app, _ = _make_app()
 
-    # Public health endpoint
     code, _, raw = _wsgi_call(app, "GET", "/api/health")
     assert code == 200
     assert json.loads(raw)["status"] == "ok"
 
-    # Preflight CORS allowed vs blocked
     code, hdrs, _ = _wsgi_call(
         app, "OPTIONS", "/api/filters", headers={"Origin": "https://antoineacquaviva.github.io"}
     )
@@ -199,7 +209,6 @@ def test_auth_cors_and_filters_discovery() -> None:
     assert code == 204
     assert "Access-Control-Allow-Origin" not in hdrs_bad
 
-    # Unauthorized requests rejected
     code, _, _ = _wsgi_call(app, "GET", "/api/filters")
     assert code == 401
     code, _, _ = _wsgi_call(
@@ -207,7 +216,6 @@ def test_auth_cors_and_filters_discovery() -> None:
     )
     assert code == 401
 
-    # Authorized filter discovery lists Niveau 1 then Niveau 2 with Final checkpoint first
     auth = {"Authorization": "Bearer super-secret-test-token"}
     code, _, raw = _wsgi_call(app, "GET", "/api/filters", headers=auth)
     assert code == 200
@@ -224,7 +232,6 @@ def test_end_to_end_upload_submit_poll_and_signed_media() -> None:
     app, gcp = _make_app()
     auth = {"Authorization": "Bearer super-secret-test-token"}
 
-    # 1) Init job for Niveau 2
     code, _, raw = _wsgi_call(
         app,
         "POST",
@@ -238,7 +245,6 @@ def test_end_to_end_upload_submit_poll_and_signed_media() -> None:
     spec_name = created["spec_name"]
     assert spec_name == "amazonia_tribal_graphic"
 
-    # Reject corrupted non-image upload
     code, _, _ = _wsgi_call(
         app,
         "POST",
@@ -248,7 +254,6 @@ def test_end_to_end_upload_submit_poll_and_signed_media() -> None:
     )
     assert code == 400
 
-    # 2) Upload valid PNG
     png_bytes = _sample_png_bytes()
     code, _, raw = _wsgi_call(
         app,
@@ -262,7 +267,6 @@ def test_end_to_end_upload_submit_poll_and_signed_media() -> None:
     assert uploaded["filename"] == "Ma_Photo_Test.png"
     assert uploaded["width"] == 640 and uploaded["height"] == 480
 
-    # 3) Submit Cloud Batch L4 Spot job with custom settings
     submit_body = {
         "mode": "controlnet_canny",
         "strengths": [0.35, 0.50],
@@ -286,11 +290,9 @@ def test_end_to_end_upload_submit_poll_and_signed_media() -> None:
     submitted = json.loads(raw)
     assert submitted["state"] == "QUEUED"
     assert submitted["input_count"] == 1
-    # Forbidden term "tribal painting" stripped by differential filter
     assert "tribal" not in submitted["items"][0]["prompt"]
     assert submitted["items"][0]["prompt"].startswith("amazonia_graphic_v1, green rectangle")
 
-    # Verify FinOps guardrails in submitted Cloud Batch spec
     batch_job = gcp.jobs[job_id]
     policy = batch_job["allocationPolicy"]["instances"][0]["policy"]
     assert policy["machineType"] == "g2-standard-8"
@@ -298,13 +300,9 @@ def test_end_to_end_upload_submit_poll_and_signed_media() -> None:
     assert policy["accelerators"] == [{"type": "nvidia-l4", "count": 1}]
     assert batch_job["taskGroups"][0]["taskSpec"]["volumes"][0]["mountPath"] == GCS_MOUNT_ROOT
 
-    # 4) Simulate GPU completion outputs in GCS and poll job
     rel_base = f"lora-factory/{spec_name}/apply/{job_id}"
     gcp.seed_object(
-        "amazonia-sim-runs",
-        f"{rel_base}/outputs/originals/Ma_Photo_Test.png",
-        png_bytes,
-        "image/png",
+        "amazonia-sim-runs", f"{rel_base}/outputs/originals/Ma_Photo_Test.png", png_bytes
     )
     gcp.seed_object(
         "amazonia-sim-runs", f"{rel_base}/outputs/Ma_Photo_Test__cn035.png", png_bytes, "image/png"
@@ -315,7 +313,7 @@ def test_end_to_end_upload_submit_poll_and_signed_media() -> None:
     orig_mount = f"{GCS_MOUNT_ROOT}/{rel_base}/outputs/originals/Ma_Photo_Test.png"
     out_mount = f"{GCS_MOUNT_ROOT}/{rel_base}/outputs/Ma_Photo_Test__cn035.png"
     summary_payload = {
-        "meta": {"spec_name": spec_name, "mode": "controlnet_canny"},
+        "meta": {"spec_name": spec_name, "mode": "controlnet_canny", "lora_scale": 1.2},
         "records": [
             {
                 "source_filename": "Ma_Photo_Test.png",
@@ -350,19 +348,26 @@ def test_end_to_end_upload_submit_poll_and_signed_media() -> None:
     variant = detail["records"][0]["variants"][0]
     assert variant["filename"] == "Ma_Photo_Test__cn035.png"
 
-    # 5) Fetch signed media URL (download=1) and test tampered/path-traversal rejection
+    # Full download URL + JPEG thumbnail endpoint
     dl_path = urllib.parse.urlsplit(variant["download_url"])
     code, hdrs, media_bytes = _wsgi_call(app, "GET", f"{dl_path.path}?{dl_path.query}")
     assert code == 200
     assert media_bytes == png_bytes
     assert "attachment" in hdrs.get("Content-Disposition", "")
 
-    # Tampered signature rejected
+    prev_path = urllib.parse.urlsplit(variant["preview_url"])
+    code, th_hdrs, th_bytes = _wsgi_call(
+        app, "GET", f"{prev_path.path}?{prev_path.query}&thumb=240"
+    )
+    assert code == 200
+    assert th_hdrs["Content-Type"] == "image/jpeg"
+    with Image.open(io.BytesIO(th_bytes)) as th_img:
+        assert max(th_img.size) <= 240
+
     tampered_q = dl_path.query.replace("sig=", "sig=deadbeef")
     code, _, _ = _wsgi_call(app, "GET", f"{dl_path.path}?{tampered_q}")
     assert code == 403
 
-    # Path traversal rejected
     code, _, _ = _wsgi_call(
         app,
         "GET",
@@ -370,12 +375,127 @@ def test_end_to_end_upload_submit_poll_and_signed_media() -> None:
     )
     assert code == 400
 
-    # History listing returns our job
-    code, _, raw = _wsgi_call(app, "GET", "/api/jobs", headers=auth)
+
+def test_persistent_gallery_hide_restore_and_reuse() -> None:
+    app, gcp = _make_app()
+    auth = {"Authorization": "Bearer super-secret-test-token"}
+    png_bytes = _sample_png_bytes()
+
+    # Seed two jobs (Niveau 1 and Niveau 2) on the SAME original filename
+    jobs_seed = [
+        ("amazonia_tribal", "lf-apply-amazonia-tribal-20261128-161247", 0.40, "cn040"),
+        (
+            "amazonia_tribal_graphic",
+            "lf-apply-amazonia-tribal-graphic-20261128-174605",
+            0.45,
+            "cn045",
+        ),
+    ]
+    for sp, jid, st, tag in jobs_seed:
+        rel = f"lora-factory/{sp}/apply/{jid}"
+        gcp.seed_object("amazonia-sim-runs", f"{rel}/outputs/originals/jaguar.jpg", png_bytes)
+        gcp.seed_object("amazonia-sim-runs", f"{rel}/outputs/jaguar__{tag}.png", png_bytes)
+        gcp.seed_object("amazonia-sim-runs", f"{rel}/outputs/edges/jaguar__canny.png", png_bytes)
+        summary = {
+            "meta": {"spec_name": sp, "mode": "controlnet_canny", "lora_scale": 1.2, "seed": 42},
+            "records": [
+                {
+                    "source_filename": "jaguar.jpg",
+                    "original_copy_path": f"{GCS_MOUNT_ROOT}/{rel}/outputs/originals/jaguar.jpg",
+                    "canny_path": f"{GCS_MOUNT_ROOT}/{rel}/outputs/edges/jaguar__canny.png",
+                    "width": 1280,
+                    "height": 832,
+                    "prompt": f"{sp}, jaguar",
+                    "variants": [
+                        {
+                            "strength": st,
+                            "label": f"CN {st:.2f}",
+                            "output_path": f"{GCS_MOUNT_ROOT}/{rel}/outputs/jaguar__{tag}.png",
+                        }
+                    ],
+                }
+            ],
+        }
+        gcp.seed_object(
+            "amazonia-sim-runs",
+            f"{rel}/outputs/apply_summary.json",
+            json.dumps(summary).encode(),
+            "application/json",
+        )
+
+    # 1) Unified gallery groups both N1 and N2 variants under ONE original card
+    code, _, raw = _wsgi_call(app, "GET", "/api/gallery", headers=auth)
     assert code == 200
-    listed = json.loads(raw)["jobs"]
-    assert len(listed) == 1
-    assert listed[0]["job_id"] == job_id
+    gal = json.loads(raw)
+    assert gal["stats"]["originals_count"] == 1
+    assert gal["stats"]["variants_count"] == 2
+    orig = gal["originals"][0]
+    assert orig["filename"] == "jaguar.jpg"
+    assert [v["level"] for v in orig["variants"]] == [1, 2]
+    assert orig["canny"] is not None
+    # Download filenames across N1 and N2 are collision-free
+    assert orig["variants"][0]["download_filename"] != orig["variants"][1]["download_filename"]
+
+    # 2) Non-destructive hide & restore persisted in GCS
+    v_id = orig["variants"][0]["id"]
+    code, _, raw = _wsgi_call(
+        app,
+        "POST",
+        "/api/gallery/visibility",
+        body=json.dumps({"id": v_id, "hidden": True}).encode(),
+        headers={**auth, "Content-Type": "application/json"},
+    )
+    assert code == 200
+    assert json.loads(raw)["hidden_count"] == 1
+
+    code, _, raw = _wsgi_call(app, "GET", "/api/gallery", headers=auth)
+    gal2 = json.loads(raw)
+    assert gal2["stats"]["hidden_variants_count"] == 1
+    assert gal2["originals"][0]["variants"][0]["hidden"] is True
+    assert gal2["originals"][0]["variants"][1]["hidden"] is False
+
+    # Restore
+    code, _, raw = _wsgi_call(
+        app,
+        "POST",
+        "/api/gallery/visibility",
+        body=json.dumps({"id": v_id, "hidden": False}).encode(),
+        headers={**auth, "Content-Type": "application/json"},
+    )
+    assert code == 200
+    assert json.loads(raw)["hidden_count"] == 0
+
+    # 3) Reuse an existing original directly inside GCS for a brand-new job
+    code, _, raw = _wsgi_call(
+        app,
+        "POST",
+        "/api/jobs",
+        body=json.dumps({"filter": "amazonia_tribal_graphic"}).encode(),
+        headers={**auth, "Content-Type": "application/json"},
+    )
+    new_job = json.loads(raw)["job_id"]
+    ref = orig["source_ref"]
+    code, _, raw = _wsgi_call(
+        app,
+        "POST",
+        f"/api/jobs/amazonia_tribal_graphic/{new_job}/reuse",
+        body=json.dumps(
+            {
+                "source_spec": ref["spec_name"],
+                "source_job_id": ref["job_id"],
+                "source_rel_file": ref["rel_file"],
+                "filename": ref["filename"],
+            }
+        ).encode(),
+        headers={**auth, "Content-Type": "application/json"},
+    )
+    assert code == 201, raw.decode()
+    assert json.loads(raw)["reused"] is True
+    dst_key = (
+        "amazonia-sim-runs",
+        f"lora-factory/amazonia_tribal_graphic/apply/{new_job}/inputs/jaguar.jpg",
+    )
+    assert dst_key in gcp.objects
 
 
 def test_sanitize_upload_filename() -> None:

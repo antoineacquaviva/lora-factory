@@ -22,6 +22,7 @@ import time
 import urllib.parse
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -54,17 +55,22 @@ MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MiB per image
 MAX_IMAGES_PER_JOB = 12
 MAX_STRENGTHS_PER_JOB = 4
 MEDIA_URL_TTL_SECONDS = 3600
+MIN_THUMB_PX = 128
+MAX_THUMB_PX = 800
 
 SAFE_SPEC_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
 SAFE_JOB_RE = re.compile(r"^lf-apply-[a-z0-9-]{4,60}$")
 SAFE_REL_FILE_RE = re.compile(r"^(outputs|inputs)/[A-Za-z0-9._/-]{1,200}$")
 CHECKPOINT_STEP_RE = re.compile(r"_(\d{6,9})\.safetensors$")
+JOB_TS_RE = re.compile(r"(\d{8})-(\d{6})$")
+ACTIVE_BATCH_STATES = frozenset({"QUEUED", "SCHEDULED", "RUNNING"})
 
 # Curated display metadata & recommended defaults for trained LoRA filters ("niveaux 1 et 2")
 FILTER_UI_PRESETS: dict[str, dict[str, Any]] = {
     "amazonia_tribal": {
         "level": 1,
         "level_label": "Niveau 1",
+        "short_level": "N1",
         "title": "Amazonia Tribal (Mixte)",
         "subtitle": "Art tribal amazonien & art naif bresilien (peintures, textiles, motifs)",
         "defaults": {
@@ -88,6 +94,7 @@ FILTER_UI_PRESETS: dict[str, dict[str, Any]] = {
     "amazonia_tribal_graphic": {
         "level": 2,
         "level_label": "Niveau 2",
+        "short_level": "N2",
         "title": "Amazonia Tribal Graphic 2D",
         "subtitle": "2D graphique pur (Chico da Silva, aplats colores, motifs & pointilles)",
         "defaults": {
@@ -118,6 +125,7 @@ def _default_filter_ui_meta(spec: FilterSpec) -> dict[str, Any]:
     return {
         "level": 99,
         "level_label": "Filtre",
+        "short_level": spec.name[:8],
         "title": spec.name.replace("_", " ").title(),
         "subtitle": spec.description or f"Filtre LoRA ({spec.trigger_word})",
         "defaults": {
@@ -152,6 +160,24 @@ def sanitize_upload_filename(raw_name: str) -> str:
     if ext not in SUPPORTED_IMAGE_EXTENSIONS:
         ext = ".png"
     return f"{stem[:80]}{ext}"
+
+
+def _sanitize_download_name(raw_name: str, fallback: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(raw_name).name).strip("._-")
+    return cleaned[:120] if cleaned else fallback
+
+
+def _parse_job_timestamp_iso(job_id: str) -> str:
+    match = JOB_TS_RE.search(job_id)
+    if not match:
+        return ""
+    try:
+        dt = datetime.strptime(f"{match.group(1)}{match.group(2)}", "%Y%m%d%H%M%S").replace(
+            tzinfo=UTC
+        )
+        return dt.isoformat().replace("+00:00", "Z")
+    except ValueError:
+        return ""
 
 
 def _parse_allowed_origins(raw: str | None) -> tuple[str, ...]:
@@ -215,6 +241,35 @@ def _infer_spec_from_batch_job(job: dict[str, Any]) -> str | None:
     return None
 
 
+def _build_variant_download_name(
+    source_filename: str,
+    short_level: str,
+    output_filename: str,
+    job_id: str,
+) -> str:
+    """Create a descriptive, collision-free PNG filename for single and ZIP downloads."""
+    out_path = Path(output_filename)
+    ext = out_path.suffix.lower() or ".png"
+    src_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(source_filename).stem).strip("._-") or "image"
+    # Extract suffix tag like cn035 or s060 from worker output name
+    tag_match = re.search(r"__((?:cn|s)\d{3})$", out_path.stem)
+    tag = tag_match.group(1) if tag_match else out_path.stem[-12:]
+    ts_match = JOB_TS_RE.search(job_id)
+    ts_short = ts_match.group(2) if ts_match else job_id[-6:]
+    lvl_slug = re.sub(r"[^A-Za-z0-9]+", "", short_level) or "F"
+    return f"{src_stem[:55]}__{lvl_slug}_{tag}_{ts_short}{ext}"
+
+
+def _make_jpeg_thumbnail(raw_bytes: bytes, max_px: int) -> bytes:
+    """Resize image bytes to a lightweight JPEG thumbnail for fast gallery loading."""
+    with Image.open(io.BytesIO(raw_bytes)) as opened:
+        rgb = ImageOps.exif_transpose(opened).convert("RGB")
+        rgb.thumbnail((max_px, max_px), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        rgb.save(buf, format="JPEG", quality=84, optimize=True)
+    return buf.getvalue()
+
+
 def _discover_checkpoints_for_spec(
     gcp: GcpRestClient,
     spec: FilterSpec,
@@ -251,7 +306,6 @@ def _discover_checkpoints_for_spec(
             }
         )
 
-    # Sort by newest training job_id desc, then final checkpoint first, then highest step desc
     found.sort(
         key=lambda item: (
             str(item["job_id"]),
@@ -316,6 +370,34 @@ class LoraStudioApp:
         for spec in self._specs_cache.values():
             return spec.training.gcp_region
         return os.environ.get("GCP_REGION", "europe-west4")
+
+    def _studio_bucket_and_prefix(self) -> tuple[str, str]:
+        for spec in self._specs_cache.values():
+            return spec.training.gcs_bucket, spec.training.gcs_prefix.strip("/")
+        return "amazonia-sim-runs", "lora-factory"
+
+    def _hidden_state_object(self) -> tuple[str, str]:
+        bucket, prefix = self._studio_bucket_and_prefix()
+        return bucket, f"{prefix}/_studio/hidden.json"
+
+    def _load_hidden_ids(self) -> set[str]:
+        bucket, obj_name = self._hidden_state_object()
+        data = self.gcp.gcs_download_json(bucket, obj_name)
+        if not data or not isinstance(data.get("hidden_ids"), list):
+            return set()
+        return {str(x).strip() for x in data["hidden_ids"] if str(x).strip()}
+
+    def _save_hidden_ids(self, hidden_ids: set[str]) -> list[str]:
+        bucket, obj_name = self._hidden_state_object()
+        ordered = sorted(hidden_ids)
+        payload = {"hidden_ids": ordered, "updated_at": datetime.now(UTC).isoformat()}
+        self.gcp.gcs_upload_bytes(
+            bucket,
+            obj_name,
+            json.dumps(payload, indent=2).encode("utf-8"),
+            content_type="application/json",
+        )
+        return ordered
 
     # ------------------------------------------------------------------
     # HTTP & Security Helpers
@@ -406,6 +488,8 @@ class LoraStudioApp:
         rel_file: str,
         *,
         download: bool = False,
+        thumb: int | None = None,
+        dl_name: str | None = None,
     ) -> str:
         exp = int(time.time()) + MEDIA_URL_TTL_SECONDS
         sig = _sign_media_token(self.access_token, spec_name, job_id, rel_file, exp)
@@ -418,6 +502,10 @@ class LoraStudioApp:
         }
         if download:
             query["download"] = "1"
+        if thumb is not None:
+            query["thumb"] = str(max(MIN_THUMB_PX, min(MAX_THUMB_PX, int(thumb))))
+        if dl_name:
+            query["dl_name"] = _sanitize_download_name(dl_name, Path(rel_file).name)
         base = self._base_url(environ)
         return f"{base}/api/media?{urllib.parse.urlencode(query)}"
 
@@ -439,6 +527,7 @@ class LoraStudioApp:
                     "name": spec.name,
                     "level": ui_meta["level"],
                     "level_label": ui_meta["level_label"],
+                    "short_level": ui_meta["short_level"],
                     "title": ui_meta["title"],
                     "subtitle": ui_meta["subtitle"],
                     "description": spec.description,
@@ -464,6 +553,295 @@ class LoraStudioApp:
                 "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
                 "filters": filters_out,
             },
+        )
+
+    def _handle_gallery(
+        self, environ: dict[str, Any], start_response: StartResponse
+    ) -> Iterable[bytes]:
+        """Aggregate all originals and filtered variants across every apply job on GCS."""
+        summary_entries: list[tuple[FilterSpec, str, str]] = []
+
+        def _list_spec_summaries(spec: FilterSpec) -> list[tuple[FilterSpec, str, str]]:
+            train_cfg = spec.training
+            prefix = f"{train_cfg.gcs_prefix.strip('/')}/{spec.name}/apply/"
+            objs = self.gcp.gcs_list_objects(train_cfg.gcs_bucket, prefix)
+            pat = re.compile(rf"^{re.escape(prefix)}(lf-apply-[^/]+)/outputs/apply_summary\.json$")
+            found: list[tuple[FilterSpec, str, str]] = []
+            for obj in objs:
+                name = str(obj.get("name", ""))
+                m = pat.match(name)
+                if m:
+                    found.append((spec, m.group(1), name))
+            return found
+
+        specs_list = list(self._specs_cache.values())
+        with ThreadPoolExecutor(max_workers=max(1, min(6, len(specs_list) + 2))) as pool:
+            hidden_future = pool.submit(self._load_hidden_ids)
+            jobs_future = pool.submit(
+                self.gcp.batch_list_jobs, self._default_region(), page_size=20
+            )
+            spec_futures = [pool.submit(_list_spec_summaries, sp) for sp in specs_list]
+
+            for fut in spec_futures:
+                summary_entries.extend(fut.result())
+            hidden_ids = hidden_future.result()
+            raw_batch_jobs = jobs_future.result()
+
+        # Fetch all apply_summary.json documents in parallel
+        def _fetch_summary(
+            entry: tuple[FilterSpec, str, str],
+        ) -> tuple[FilterSpec, str, dict[str, Any] | None]:
+            spec, job_id, obj_name = entry
+            return spec, job_id, self.gcp.gcs_download_json(spec.training.gcs_bucket, obj_name)
+
+        summaries: list[tuple[FilterSpec, str, dict[str, Any]]] = []
+        if summary_entries:
+            with ThreadPoolExecutor(max_workers=min(8, len(summary_entries))) as pool:
+                for spec, job_id, doc in pool.map(_fetch_summary, summary_entries):
+                    if doc and isinstance(doc.get("records"), list):
+                        summaries.append((spec, job_id, doc))
+
+        # Sort newest job_id first so canonical original metadata comes from latest run
+        summaries.sort(key=lambda item: item[1], reverse=True)
+
+        originals_map: dict[str, dict[str, Any]] = {}
+        total_variants = 0
+        hidden_variants = 0
+
+        for spec, job_id, doc in summaries:
+            train_cfg = spec.training
+            ui_meta = _default_filter_ui_meta(spec)
+            meta = doc.get("meta") if isinstance(doc.get("meta"), dict) else {}
+            mode = str(meta.get("mode") or "img2img")
+            created_at = _parse_job_timestamp_iso(job_id)
+
+            for rec in doc.get("records", []):
+                source_filename = str(rec.get("source_filename") or "").strip()
+                if not source_filename:
+                    continue
+                orig_key = source_filename.lower()
+                orig_id = f"original:{orig_key}"
+
+                orig_rel = _extract_rel_from_mount(
+                    str(rec.get("original_copy_path", "")),
+                    train_cfg.gcs_prefix,
+                    spec.name,
+                    job_id,
+                )
+                canny_raw = rec.get("canny_path")
+                canny_rel = (
+                    _extract_rel_from_mount(str(canny_raw), train_cfg.gcs_prefix, spec.name, job_id)
+                    if canny_raw
+                    else None
+                )
+
+                if orig_key not in originals_map:
+                    originals_map[orig_key] = {
+                        "id": orig_id,
+                        "key": orig_key,
+                        "filename": source_filename,
+                        "width": rec.get("width"),
+                        "height": rec.get("height"),
+                        "latest_at": created_at,
+                        "hidden": orig_id in hidden_ids,
+                        "thumb_url": self._build_signed_media_url(
+                            environ, spec.name, job_id, orig_rel, thumb=480
+                        ),
+                        "full_url": self._build_signed_media_url(
+                            environ, spec.name, job_id, orig_rel
+                        ),
+                        "download_url": self._build_signed_media_url(
+                            environ,
+                            spec.name,
+                            job_id,
+                            orig_rel,
+                            download=True,
+                            dl_name=source_filename,
+                        ),
+                        "source_ref": {
+                            "spec_name": spec.name,
+                            "job_id": job_id,
+                            "rel_file": orig_rel,
+                            "filename": source_filename,
+                        },
+                        "canny": None,
+                        "variants": [],
+                    }
+
+                group = originals_map[orig_key]
+                if created_at and created_at > str(group["latest_at"]):
+                    group["latest_at"] = created_at
+                if canny_rel and group["canny"] is None:
+                    canny_dl = _build_variant_download_name(
+                        source_filename, "canny", Path(canny_rel).name, job_id
+                    )
+                    group["canny"] = {
+                        "id": f"{spec.name}/{job_id}/{canny_rel}",
+                        "filename": Path(canny_rel).name,
+                        "download_filename": canny_dl,
+                        "thumb_url": self._build_signed_media_url(
+                            environ, spec.name, job_id, canny_rel, thumb=480
+                        ),
+                        "full_url": self._build_signed_media_url(
+                            environ, spec.name, job_id, canny_rel
+                        ),
+                        "download_url": self._build_signed_media_url(
+                            environ,
+                            spec.name,
+                            job_id,
+                            canny_rel,
+                            download=True,
+                            dl_name=canny_dl,
+                        ),
+                    }
+
+                for var in rec.get("variants", []):
+                    out_rel = _extract_rel_from_mount(
+                        str(var.get("output_path", "")),
+                        train_cfg.gcs_prefix,
+                        spec.name,
+                        job_id,
+                    )
+                    var_id = f"{spec.name}/{job_id}/{out_rel}"
+                    is_hidden = var_id in hidden_ids
+                    total_variants += 1
+                    if is_hidden:
+                        hidden_variants += 1
+                    dl_filename = _build_variant_download_name(
+                        source_filename,
+                        str(ui_meta["short_level"]),
+                        Path(out_rel).name,
+                        job_id,
+                    )
+                    group["variants"].append(
+                        {
+                            "id": var_id,
+                            "spec_name": spec.name,
+                            "level": ui_meta["level"],
+                            "level_label": ui_meta["level_label"],
+                            "short_level": ui_meta["short_level"],
+                            "filter_title": ui_meta["title"],
+                            "job_id": job_id,
+                            "created_at": created_at,
+                            "mode": mode,
+                            "strength": var.get("strength"),
+                            "label": var.get("label") or f"Intensité {var.get('strength')}",
+                            "lora_scale": meta.get("lora_scale"),
+                            "num_inference_steps": meta.get("num_inference_steps"),
+                            "guidance_scale": meta.get("guidance_scale"),
+                            "seed": meta.get("seed"),
+                            "prompt": rec.get("prompt") or "",
+                            "filename": Path(out_rel).name,
+                            "download_filename": dl_filename,
+                            "hidden": is_hidden,
+                            "thumb_url": self._build_signed_media_url(
+                                environ, spec.name, job_id, out_rel, thumb=480
+                            ),
+                            "full_url": self._build_signed_media_url(
+                                environ, spec.name, job_id, out_rel
+                            ),
+                            "download_url": self._build_signed_media_url(
+                                environ,
+                                spec.name,
+                                job_id,
+                                out_rel,
+                                download=True,
+                                dl_name=dl_filename,
+                            ),
+                        }
+                    )
+
+        originals_list = list(originals_map.values())
+        originals_list.sort(key=lambda g: (str(g["latest_at"]), str(g["filename"])), reverse=True)
+        for group in originals_list:
+            group["variants"].sort(
+                key=lambda v: (
+                    int(v["level"]),
+                    str(v["mode"]),
+                    float(v["strength"] or 0.0),
+                    str(v["job_id"]),
+                )
+            )
+
+        # Surface any currently active Cloud Batch apply jobs so UI auto-tracks them
+        active_jobs: list[dict[str, Any]] = []
+        for job in raw_batch_jobs:
+            full_name = str(job.get("name", ""))
+            jid = full_name.rsplit("/", 1)[-1]
+            if not jid.startswith("lf-apply-"):
+                continue
+            status = job.get("status") or {}
+            st = str(status.get("state", "UNKNOWN"))
+            if st not in ACTIVE_BATCH_STATES:
+                continue
+            sp_name = _infer_spec_from_batch_job(job)
+            if not sp_name or sp_name not in self._specs_cache:
+                continue
+            ui_meta = _default_filter_ui_meta(self._specs_cache[sp_name])
+            active_jobs.append(
+                {
+                    "job_id": jid,
+                    "spec_name": sp_name,
+                    "filter_title": f"{ui_meta['level_label']} — {ui_meta['title']}",
+                    "state": st,
+                    "create_time": job.get("createTime"),
+                }
+            )
+
+        hidden_originals = sum(1 for g in originals_list if g["hidden"])
+        return self._json_response(
+            environ,
+            start_response,
+            "200 OK",
+            {
+                "originals": originals_list,
+                "active_jobs": active_jobs,
+                "stats": {
+                    "originals_count": len(originals_list),
+                    "variants_count": total_variants,
+                    "hidden_originals_count": hidden_originals,
+                    "hidden_variants_count": hidden_variants,
+                    "hidden_total_count": hidden_originals + hidden_variants,
+                },
+            },
+        )
+
+    def _handle_gallery_visibility(
+        self, environ: dict[str, Any], start_response: StartResponse
+    ) -> Iterable[bytes]:
+        """Hide or restore gallery items non-destructively (persisted in GCS JSON)."""
+        body = self._read_json_body(environ)
+        raw_ids: list[str] = []
+        if isinstance(body.get("ids"), list):
+            raw_ids = [str(x).strip() for x in body["ids"] if str(x).strip()]
+        elif body.get("id"):
+            raw_ids = [str(body["id"]).strip()]
+        if not raw_ids or len(raw_ids) > 200:
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "Fournis entre 1 et 200 identifiants d'image."},
+            )
+        if "hidden" not in body or not isinstance(body["hidden"], bool):
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "Le champ booléen 'hidden' (true/false) est requis."},
+            )
+        hide = bool(body["hidden"])
+        current = self._load_hidden_ids()
+        if hide:
+            current.update(raw_ids)
+        else:
+            current.difference_update(raw_ids)
+        saved = self._save_hidden_ids(current)
+        return self._json_response(
+            environ,
+            start_response,
+            "200 OK",
+            {"hidden_ids": saved, "hidden_count": len(saved)},
         )
 
     def _handle_create_job(
@@ -548,7 +926,6 @@ class LoraStudioApp:
                 {"error": f"Fichier image invalide ({safe_name}) : {exc}"},
             )
 
-        # Avoid overwriting an already-uploaded file with the same name
         if safe_name in existing_names:
             stem = Path(safe_name).stem
             ext = Path(safe_name).suffix
@@ -571,6 +948,76 @@ class LoraStudioApp:
                 "height": height,
                 "format": fmt,
             },
+        )
+
+    def _handle_reuse_input(
+        self,
+        environ: dict[str, Any],
+        start_response: StartResponse,
+        spec_name: str,
+        job_id: str,
+    ) -> Iterable[bytes]:
+        """Copy an existing gallery original directly inside GCS into a new apply job's inputs."""
+        if spec_name not in self._specs_cache or not SAFE_JOB_RE.match(job_id):
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "Identifiant de filtre ou de job invalide."},
+            )
+        body = self._read_json_body(environ)
+        src_spec_name = str(body.get("source_spec", "")).strip()
+        src_job_id = str(body.get("source_job_id", "")).strip()
+        src_rel_file = str(body.get("source_rel_file", "")).strip()
+        raw_filename = str(body.get("filename") or Path(src_rel_file).name).strip()
+
+        if (
+            src_spec_name not in self._specs_cache
+            or not SAFE_JOB_RE.match(src_job_id)
+            or not SAFE_REL_FILE_RE.match(src_rel_file)
+            or ".." in Path(src_rel_file).parts
+        ):
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": "Référence d'image originale invalide."},
+            )
+
+        dst_spec = self._specs_cache[spec_name]
+        src_spec = self._specs_cache[src_spec_name]
+        dst_cfg = dst_spec.training
+        src_cfg = src_spec.training
+
+        safe_name = sanitize_upload_filename(raw_filename)
+        inputs_prefix = f"{dst_cfg.gcs_prefix.strip('/')}/{dst_spec.name}/apply/{job_id}/inputs/"
+        existing = self.gcp.gcs_list_objects(dst_cfg.gcs_bucket, inputs_prefix)
+        existing_names = {Path(str(o.get("name", ""))).name for o in existing}
+        if len(existing_names) >= MAX_IMAGES_PER_JOB and safe_name not in existing_names:
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": f"Maximum {MAX_IMAGES_PER_JOB} images par lot atteint."},
+            )
+        if safe_name in existing_names:
+            stem = Path(safe_name).stem
+            ext = Path(safe_name).suffix
+            idx = 2
+            while f"{stem}_{idx}{ext}" in existing_names:
+                idx += 1
+            safe_name = f"{stem}_{idx}{ext}"
+
+        src_obj = (
+            f"{src_cfg.gcs_prefix.strip('/')}/{src_spec.name}/apply/{src_job_id}/{src_rel_file}"
+        )
+        dst_obj = f"{inputs_prefix}{safe_name}"
+        self.gcp.gcs_copy_object(src_cfg.gcs_bucket, src_obj, dst_cfg.gcs_bucket, dst_obj)
+        return self._json_response(
+            environ,
+            start_response,
+            "201 Created",
+            {"filename": safe_name, "reused": True},
         )
 
     def _handle_submit_job(
@@ -680,7 +1127,6 @@ class LoraStudioApp:
         prompt_override = str(body.get("prompt_override") or "").strip()
         negative_prompt = str(body.get("negative_prompt") or ANTI_PHOTO_NEGATIVE_PROMPT).strip()
 
-        # Verify uploaded inputs exist on GCS
         gcs_rel_base = f"{train_cfg.gcs_prefix.strip('/')}/{spec.name}/apply/{job_id}"
         inputs_prefix = f"{gcs_rel_base}/inputs/"
         input_objs = [
@@ -704,7 +1150,6 @@ class LoraStudioApp:
                 {"error": f"Trop d'images ({len(input_objs)} > {MAX_IMAGES_PER_JOB})."},
             )
 
-        # Resolve trained LoRA .safetensors checkpoint URI
         checkpoints = _discover_checkpoints_for_spec(self.gcp, spec)
         if not checkpoints:
             return self._json_response(
@@ -728,7 +1173,6 @@ class LoraStudioApp:
             resolved_lora_uri = str(checkpoints[0]["gcs_uri"])
         lora_mount_path = gcs_uri_to_mount_path(resolved_lora_uri, train_cfg.gcs_bucket)
 
-        # Build prompts (Vertex AI Gemini Vision ADC auto-prompt or manual override)
         mount_base = f"{GCS_MOUNT_ROOT}/{gcs_rel_base}"
         prompt_warnings: list[str] = []
         active_describer: DescriberFn | None = None
@@ -783,7 +1227,6 @@ class LoraStudioApp:
         else:
             config_items = [_build_item(o) for o in input_objs]
 
-        # Stage worker_apply.py + apply_config.json + batch_job.json to GCS
         worker_bytes = self.worker_script_path.read_bytes()
         self.gcp.gcs_upload_bytes(
             train_cfg.gcs_bucket,
@@ -1048,6 +1491,8 @@ class LoraStudioApp:
         exp_raw = (qs.get("exp") or ["0"])[0]
         sig = (qs.get("sig") or [""])[0]
         download = (qs.get("download") or ["0"])[0] == "1"
+        thumb_raw = (qs.get("thumb") or [""])[0].strip()
+        dl_name_raw = (qs.get("dl_name") or [""])[0].strip()
 
         if (
             spec_name not in self._specs_cache
@@ -1088,14 +1533,25 @@ class LoraStudioApp:
         payload, gcs_ctype = downloaded
         guessed = mimetypes.guess_type(rel_file)[0]
         content_type = guessed or gcs_ctype or "application/octet-stream"
+        cache_ttl = 300
+
+        if thumb_raw and not download:
+            try:
+                thumb_px = max(MIN_THUMB_PX, min(MAX_THUMB_PX, int(thumb_raw)))
+                payload = _make_jpeg_thumbnail(payload, thumb_px)
+                content_type = "image/jpeg"
+                cache_ttl = 86400
+            except (ValueError, OSError, UnidentifiedImageError):
+                pass
+
         headers: list[tuple[str, str]] = [
             ("Content-Type", content_type),
             ("Content-Length", str(len(payload))),
-            ("Cache-Control", "private, max-age=300"),
+            ("Cache-Control", f"private, max-age={cache_ttl}"),
             *self._cors_headers(environ),
         ]
         if download:
-            safe_dl = Path(rel_file).name.replace('"', "")
+            safe_dl = _sanitize_download_name(dl_name_raw or rel_file, Path(rel_file).name)
             headers.append(("Content-Disposition", f'attachment; filename="{safe_dl}"'))
         start_response("200 OK", headers)
         return [payload]
@@ -1118,7 +1574,7 @@ class LoraStudioApp:
                     environ,
                     start_response,
                     "200 OK",
-                    {"status": "ok", "service": "lora-factory-web-api", "version": "2.0.0"},
+                    {"status": "ok", "service": "lora-factory-web-api", "version": "2.1.0"},
                 )
 
             if method == "GET" and path == "/api/media":
@@ -1134,6 +1590,12 @@ class LoraStudioApp:
 
             if method == "GET" and path == "/api/filters":
                 return self._handle_filters(environ, start_response)
+
+            if method == "GET" and path == "/api/gallery":
+                return self._handle_gallery(environ, start_response)
+
+            if method == "POST" and path == "/api/gallery/visibility":
+                return self._handle_gallery_visibility(environ, start_response)
 
             if method == "POST" and path == "/api/jobs":
                 return self._handle_create_job(environ, start_response)
@@ -1151,6 +1613,8 @@ class LoraStudioApp:
                 spec_name, job_id, action = parts[2], parts[3], parts[4]
                 if method == "POST" and action == "inputs":
                     return self._handle_upload_input(environ, start_response, spec_name, job_id)
+                if method == "POST" and action == "reuse":
+                    return self._handle_reuse_input(environ, start_response, spec_name, job_id)
                 if method == "POST" and action == "submit":
                     return self._handle_submit_job(environ, start_response, spec_name, job_id)
 

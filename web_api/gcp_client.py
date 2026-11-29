@@ -94,6 +94,28 @@ class GcpRestClient:
             )
         return dict(resp.json())
 
+    def gcs_copy_object(
+        self,
+        src_bucket: str,
+        src_object: str,
+        dst_bucket: str,
+        dst_object: str,
+    ) -> dict[str, Any]:
+        """Server-side copy of a GCS object without downloading bytes through Cloud Run."""
+        sb = urllib.parse.quote(src_bucket, safe="")
+        so = urllib.parse.quote(src_object, safe="")
+        db = urllib.parse.quote(dst_bucket, safe="")
+        do = urllib.parse.quote(dst_object, safe="")
+        url = f"{GCS_API_BASE}/b/{sb}/o/{so}/copyTo/b/{db}/o/{do}"
+        resp = self._session.post(url, json={}, timeout=60)
+        if resp.status_code >= 400:
+            raise GcpRestError(
+                f"GCS copy failed ({src_object} -> {dst_object}, {resp.status_code}): "
+                f"{resp.text[:300]}",
+                status_code=resp.status_code,
+            )
+        return dict(resp.json())
+
     def gcs_download_bytes(self, bucket: str, object_name: str) -> tuple[bytes, str] | None:
         """Download object bytes and content-type from GCS; returns None if 404."""
         encoded_name = urllib.parse.quote(object_name, safe="")

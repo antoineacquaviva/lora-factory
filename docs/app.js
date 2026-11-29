@@ -1,4 +1,4 @@
-/* LoRA Factory Studio — Static GitHub Pages client (zero CDN dependencies) */
+/* LoRA Factory Studio — Persistent Gallery & Filter Runner (Static GitHub Pages) */
 "use strict";
 
 // Updated automatically after Cloud Run deployment (can also be edited in the UI)
@@ -15,7 +15,6 @@ const STATE_META = {
   RUNNING: { label: "Stylisation GPU en cours...", cls: "badge-info", pct: 70 },
   SUCCEEDED: { label: "Terminé", cls: "badge-ok", pct: 100 },
   FAILED: { label: "Échec", cls: "badge-err", pct: 100 },
-  DELETION_IN_PROGRESS: { label: "Nettoyage...", cls: "badge-muted", pct: 95 },
 };
 
 const state = {
@@ -26,8 +25,26 @@ const state = {
   maxUploadMb: 15,
   selectedFilterName: "",
   selectedMode: "controlnet_canny",
-  files: [], // [{ id, file, url, width, height }]
-  activeJob: null, // { specName, jobId, data }
+  // Queue for Bloc 1: { id, kind: 'local'|'reuse', name, previewUrl, file?, size?, width?, height?, sourceRef? }
+  queue: [],
+  // Persistent gallery from GET /api/gallery
+  gallery: {
+    originals: [],
+    active_jobs: [],
+    stats: {
+      originals_count: 0,
+      variants_count: 0,
+      hidden_total_count: 0,
+    },
+  },
+  galleryFilter: "all", // 'all' | 'level_1' | 'level_2' | 'originals' | 'filtered'
+  galleryView: "grouped", // 'grouped' | 'grid'
+  showCanny: false,
+  showHidden: false,
+  selectedIds: new Set(),
+  visibleItemsIndex: [], // flat ordered list of currently visible items (for Lightbox & ZIP)
+  lightboxIdx: -1,
+  trackedJob: null, // { specName, jobId, completedCount }
   pollTimer: null,
   isLaunching: false,
 };
@@ -72,15 +89,12 @@ function buildStoreZip(entries) {
     const lv = new DataView(local);
     lv.setUint32(0, 0x04034b50, true);
     lv.setUint16(4, 20, true);
-    lv.setUint16(6, 0x0800, true); // UTF-8 filename flag
-    lv.setUint16(8, 0, true); // method 0 = STORE
-    lv.setUint16(10, 0, true);
-    lv.setUint16(12, 0, true);
+    lv.setUint16(6, 0x0800, true);
+    lv.setUint16(8, 0, true);
     lv.setUint32(14, sum, true);
     lv.setUint32(18, data.length, true);
     lv.setUint32(22, data.length, true);
     lv.setUint16(26, nameBytes.length, true);
-    lv.setUint16(28, 0, true);
     new Uint8Array(local, 30).set(nameBytes);
     localParts.push(new Uint8Array(local), data);
 
@@ -91,17 +105,10 @@ function buildStoreZip(entries) {
     cv.setUint16(6, 20, true);
     cv.setUint16(8, 0x0800, true);
     cv.setUint16(10, 0, true);
-    cv.setUint16(12, 0, true);
-    cv.setUint16(14, 0, true);
     cv.setUint32(16, sum, true);
     cv.setUint32(20, data.length, true);
     cv.setUint32(24, data.length, true);
     cv.setUint16(28, nameBytes.length, true);
-    cv.setUint16(30, 0, true);
-    cv.setUint16(32, 0, true);
-    cv.setUint16(34, 0, true);
-    cv.setUint16(36, 0, true);
-    cv.setUint32(38, 0, true);
     cv.setUint32(42, offset, true);
     new Uint8Array(central, 46).set(nameBytes);
     centralParts.push(new Uint8Array(central));
@@ -115,13 +122,10 @@ function buildStoreZip(entries) {
   const eocd = new ArrayBuffer(22);
   const ev = new DataView(eocd);
   ev.setUint32(0, 0x06054b50, true);
-  ev.setUint16(4, 0, true);
-  ev.setUint16(6, 0, true);
   ev.setUint16(8, entries.length, true);
   ev.setUint16(10, entries.length, true);
   ev.setUint32(12, centralSize, true);
   ev.setUint32(16, offset, true);
-  ev.setUint16(20, 0, true);
 
   return new Blob([...localParts, ...centralParts, new Uint8Array(eocd)], {
     type: "application/zip",
@@ -129,7 +133,7 @@ function buildStoreZip(entries) {
 }
 
 /* -------------------------------------------------------------------------
- * UI Utilities
+ * Helpers
  * ------------------------------------------------------------------------- */
 function showAlert(message, kind = "err") {
   const el = $("global-alert");
@@ -144,27 +148,34 @@ function clearAlert() {
 }
 
 function formatBytes(bytes) {
+  if (!bytes) return "";
   if (bytes < 1024) return `${bytes} o`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} Ko`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} Mo`;
 }
 
-function formatIsoDate(iso) {
-  if (!iso) return "";
-  try {
-    return new Date(iso).toLocaleString("fr-FR", {
-      day: "2-digit",
-      month: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-  } catch {
-    return iso;
-  }
-}
-
 function stateMeta(st) {
   return STATE_META[st] || { label: st || "Inconnu", cls: "badge-muted", pct: 15 };
+}
+
+function modeShortLabel(mode) {
+  return mode === "controlnet_canny" ? "ControlNet" : "Img2Img";
+}
+
+function variantBadgeText(v) {
+  const lvl = v.short_level || v.level_label || "Filtre";
+  const prefix = v.mode === "controlnet_canny" ? "CN" : "Img";
+  const st = v.strength !== null && v.strength !== undefined ? Number(v.strength).toFixed(2) : "?";
+  return `${lvl} • ${prefix} ${st}`;
+}
+
+function variantMetaLine(v) {
+  const parts = [];
+  if (v.lora_scale) parts.push(`LoRA ${v.lora_scale}`);
+  parts.push(modeShortLabel(v.mode));
+  if (v.num_inference_steps) parts.push(`${v.num_inference_steps} steps`);
+  if (v.seed !== null && v.seed !== undefined) parts.push(`seed ${v.seed}`);
+  return parts.join(" • ");
 }
 
 async function apiFetch(path, options = {}) {
@@ -187,7 +198,7 @@ async function apiFetch(path, options = {}) {
 }
 
 /* -------------------------------------------------------------------------
- * Connection & Filter Discovery
+ * Connection & Bootstrap
  * ------------------------------------------------------------------------- */
 function setConnectedUi(connected) {
   const badge = $("conn-badge");
@@ -215,34 +226,42 @@ async function connectAndLoad(apiUrl, token) {
   btn.textContent = "Connexion...";
 
   try {
-    const data = await apiFetch("/api/filters");
+    const [filtersData, galleryData] = await Promise.all([
+      apiFetch("/api/filters"),
+      apiFetch("/api/gallery"),
+    ]);
     localStorage.setItem(STORAGE_KEYS.apiUrl, state.apiUrl);
     localStorage.setItem(STORAGE_KEYS.token, state.token);
 
-    state.filters = data.filters || [];
-    state.maxImages = data.max_images_per_job || 12;
-    state.maxUploadMb = data.max_upload_mb || 15;
-
-    if (!state.filters.length) {
-      showAlert("Aucun filtre LoRA entraîné (.safetensors) trouvé sur GCS.", "warn");
-    }
+    state.filters = filtersData.filters || [];
+    state.maxImages = filtersData.max_images_per_job || 12;
+    state.maxUploadMb = filtersData.max_upload_mb || 15;
 
     setConnectedUi(true);
     renderFilters();
     if (state.filters.length) {
       selectFilter(state.filters[0].name);
     }
-    updateFileUi();
-    await loadHistory();
+    updateQueueUi();
+    applyGalleryPayload(galleryData);
+
+    // Auto-track any running Cloud Batch job on page load
+    if (galleryData.active_jobs && galleryData.active_jobs.length) {
+      const running = galleryData.active_jobs[0];
+      startTrackingJob(running.spec_name, running.job_id);
+    }
   } catch (err) {
     setConnectedUi(false);
     showAlert(`Impossible de joindre l'API : ${err.message}`, "err");
   } finally {
     btn.disabled = false;
-    btn.textContent = "Se connecter & charger les filtres";
+    btn.textContent = "Se connecter";
   }
 }
 
+/* -------------------------------------------------------------------------
+ * Bloc 1 : Filter Selection, Settings & Input Queue (Local + Gallery Reuse)
+ * ------------------------------------------------------------------------- */
 function getSelectedFilter() {
   return state.filters.find((f) => f.name === state.selectedFilterName) || null;
 }
@@ -287,7 +306,6 @@ function selectFilter(filterName) {
   const f = getSelectedFilter();
   if (!f) return;
 
-  // Populate checkpoints dropdown
   const select = $("checkpoint-select");
   select.innerHTML = "";
   for (const cp of f.checkpoints || []) {
@@ -316,7 +334,7 @@ function selectMode(mode) {
     ? "Niveaux de fidélité aux contours ControlNet (1 à 4 valeurs)"
     : "Niveaux d'intensité Img2Img (1 à 4 valeurs)";
   $("strengths-help").textContent = isControlNet
-    ? "ControlNet : 0.30 = très libre et pictural, 0.60 = contours très fidèles à la photo."
+    ? "ControlNet : 0.30 = libre et pictural, 0.60 = contours très fidèles à la photo."
     : "Img2Img : 0.45 = proche de l'original, 0.75 = transformation plus forte.";
 
   applyModeDefaults();
@@ -357,20 +375,17 @@ function parseStrengthsField() {
   }
   for (const v of vals) {
     if (!Number.isFinite(v) || v < 0.05 || v > 0.98) {
-      throw new Error(`Valeur d'intensité invalide (${v}) : doit être comprise entre 0.05 et 0.98.`);
+      throw new Error(`Valeur invalide (${v}) : doit être comprise entre 0.05 et 0.98.`);
     }
   }
   return vals.map((v) => Math.round(v * 1000) / 1000);
 }
 
-/* -------------------------------------------------------------------------
- * File Selection & Local Thumbnails
- * ------------------------------------------------------------------------- */
-function addFiles(fileList) {
+function addLocalFiles(fileList) {
   clearAlert();
   const maxBytes = state.maxUploadMb * 1024 * 1024;
   for (const file of Array.from(fileList)) {
-    if (state.files.length >= state.maxImages) {
+    if (state.queue.length >= state.maxImages) {
       showAlert(`Maximum ${state.maxImages} images par lot atteint.`, "warn");
       break;
     }
@@ -384,9 +399,12 @@ function addFiles(fileList) {
     }
     const url = URL.createObjectURL(file);
     const entry = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      kind: "local",
+      name: file.name,
+      previewUrl: url,
       file,
-      url,
+      size: file.size,
       width: 0,
       height: 0,
     };
@@ -394,66 +412,105 @@ function addFiles(fileList) {
     img.onload = () => {
       entry.width = img.naturalWidth;
       entry.height = img.naturalHeight;
-      updateFileUi();
+      updateQueueUi();
     };
     img.src = url;
-    state.files.push(entry);
+    state.queue.push(entry);
   }
-  updateFileUi();
+  updateQueueUi();
 }
 
-function removeFile(id) {
-  const idx = state.files.findIndex((f) => f.id === id);
+function addReusedOriginal(orig) {
+  clearAlert();
+  if (state.queue.length >= state.maxImages) {
+    showAlert(`Maximum ${state.maxImages} images par lot atteint.`, "warn");
+    return;
+  }
+  // Avoid adding the exact same gallery original twice
+  const already = state.queue.some(
+    (q) => q.kind === "reuse" && q.sourceRef && q.sourceRef.filename === orig.filename,
+  );
+  if (!already) {
+    state.queue.push({
+      id: `reuse-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      kind: "reuse",
+      name: orig.filename,
+      previewUrl: orig.thumb_url,
+      width: orig.width || 0,
+      height: orig.height || 0,
+      sourceRef: orig.source_ref,
+    });
+    updateQueueUi();
+  }
+  $("apply-panel").open = true;
+  $("apply-panel").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function removeQueueItem(id) {
+  const idx = state.queue.findIndex((q) => q.id === id);
   if (idx >= 0) {
-    URL.revokeObjectURL(state.files[idx].url);
-    state.files.splice(idx, 1);
+    if (state.queue[idx].kind === "local") {
+      URL.revokeObjectURL(state.queue[idx].previewUrl);
+    }
+    state.queue.splice(idx, 1);
   }
-  updateFileUi();
+  updateQueueUi();
 }
 
-function clearAllFiles() {
-  for (const entry of state.files) URL.revokeObjectURL(entry.url);
-  state.files = [];
-  updateFileUi();
+function clearQueue() {
+  for (const item of state.queue) {
+    if (item.kind === "local") URL.revokeObjectURL(item.previewUrl);
+  }
+  state.queue = [];
+  updateQueueUi();
 }
 
-function updateFileUi() {
-  $("file-counter").textContent = `${state.files.length} / ${state.maxImages} image(s)`;
-  $("clear-files-btn").classList.toggle("hidden", state.files.length === 0);
+function updateQueueUi() {
+  $("file-counter").textContent = `${state.queue.length} / ${state.maxImages} image(s)`;
+  $("clear-files-btn").classList.toggle("hidden", state.queue.length === 0);
 
   const grid = $("preview-grid");
-  grid.classList.toggle("hidden", state.files.length === 0);
+  grid.classList.toggle("hidden", state.queue.length === 0);
   grid.innerHTML = "";
-  for (const entry of state.files) {
+  for (const item of state.queue) {
     const card = document.createElement("div");
     card.className = "preview-card";
 
     const img = document.createElement("img");
-    img.src = entry.url;
-    img.alt = entry.file.name;
+    img.src = item.previewUrl;
+    img.alt = item.name;
+    card.appendChild(img);
+
+    if (item.kind === "reuse") {
+      const originTag = document.createElement("span");
+      originTag.className = "preview-origin-tag";
+      originTag.textContent = "Galerie";
+      card.appendChild(originTag);
+    }
 
     const rm = document.createElement("button");
     rm.type = "button";
     rm.className = "preview-remove";
     rm.textContent = "×";
     rm.title = "Retirer";
-    rm.addEventListener("click", () => removeFile(entry.id));
+    rm.addEventListener("click", () => removeQueueItem(item.id));
+    card.appendChild(rm);
 
     const meta = document.createElement("div");
     meta.className = "preview-meta";
     const name = document.createElement("div");
     name.className = "preview-name";
-    name.textContent = entry.file.name;
-    name.title = entry.file.name;
-    const dims = document.createElement("div");
-    dims.className = "hint";
-    dims.textContent =
-      entry.width > 0
-        ? `${entry.width}×${entry.height} • ${formatBytes(entry.file.size)}`
-        : formatBytes(entry.file.size);
-    meta.append(name, dims);
-
-    card.append(img, rm, meta);
+    name.textContent = item.name;
+    name.title = item.name;
+    const sub = document.createElement("div");
+    sub.className = "hint";
+    const parts = [];
+    if (item.width > 0 && item.height > 0) parts.push(`${item.width}×${item.height}`);
+    if (item.size) parts.push(formatBytes(item.size));
+    if (item.kind === "reuse" && !parts.length) parts.push("Déjà sur GCS");
+    sub.textContent = parts.join(" • ");
+    meta.append(name, sub);
+    card.appendChild(meta);
     grid.appendChild(card);
   }
   updateLaunchSummary();
@@ -463,12 +520,12 @@ function updateLaunchSummary() {
   const f = getSelectedFilter();
   const btn = $("run-btn");
   const summary = $("launch-summary");
-  if (!f || state.files.length === 0 || state.isLaunching) {
+  if (!f || state.queue.length === 0 || state.isLaunching) {
     btn.disabled = true;
     if (!f) {
       summary.textContent = "Aucun filtre disponible.";
-    } else if (state.files.length === 0) {
-      summary.textContent = "Ajoute au moins une image à l'étape 1 pour démarrer.";
+    } else if (state.queue.length === 0) {
+      summary.textContent = "Ajoute une image ou clique sur « ↻ Réutiliser » dans la galerie.";
     }
     return;
   }
@@ -479,29 +536,39 @@ function updateLaunchSummary() {
   } catch {
     countLevels = 0;
   }
-  const totalOut = state.files.length * Math.max(1, countLevels);
-  const modeTxt = state.selectedMode === "controlnet_canny" ? "ControlNet Canny" : "Img2Img";
-  summary.textContent = `${state.files.length} image(s) × ${countLevels || "?"} niveau(x) = ${totalOut} rendu(s) avec ${f.level_label} (${f.title}) en ${modeTxt}.`;
+  const totalOut = state.queue.length * Math.max(1, countLevels);
+  summary.textContent = `${state.queue.length} image(s) × ${countLevels || "?"} niveau(x) = ${totalOut} rendu(s) avec ${f.level_label} (${f.title}) en ${modeShortLabel(state.selectedMode)}.`;
   btn.disabled = false;
 }
 
 /* -------------------------------------------------------------------------
- * Launch Job (Upload -> Auto-Prompt -> Cloud Batch L4 Spot -> Poll)
+ * Active GPU Job Banner & Launch Pipeline
  * ------------------------------------------------------------------------- */
-function setProgress(visible, label = "", pct = 0, detail = "") {
-  const box = $("progress-box");
-  box.classList.toggle("hidden", !visible);
+function setBanner(visible, { badgeText = "", badgeCls = "badge-info", label = "", pct = 0, detail = "", closable = false } = {}) {
+  const banner = $("active-job-banner");
+  banner.classList.toggle("hidden", !visible);
   if (!visible) return;
-  $("progress-label").textContent = label;
-  $("progress-pct").textContent = pct ? `${Math.round(pct)}%` : "";
-  $("progress-fill").style.width = `${Math.max(4, Math.min(100, pct))}%`;
-  $("progress-detail").textContent = detail;
+  const b = $("active-job-badge");
+  b.textContent = badgeText;
+  b.className = `badge ${badgeCls}`;
+  $("active-job-label").textContent = label;
+  $("active-job-pct").textContent = pct ? `${Math.round(pct)}%` : "";
+  $("active-job-fill").style.width = `${Math.max(4, Math.min(100, pct))}%`;
+  $("active-job-detail").textContent = detail;
+  $("dismiss-banner-btn").classList.toggle("hidden", !closable);
+}
+
+function stopPolling() {
+  if (state.pollTimer !== null) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
 }
 
 async function launchJob() {
   clearAlert();
   const f = getSelectedFilter();
-  if (!f || !state.files.length) return;
+  if (!f || !state.queue.length) return;
 
   let strengths;
   try {
@@ -516,7 +583,12 @@ async function launchJob() {
   stopPolling();
 
   try {
-    setProgress(true, "Création de la session de traitement...", 6, "");
+    setBanner(true, {
+      badgeText: "Préparation",
+      badgeCls: "badge-info",
+      label: "Préparation du lot sur GCS...",
+      pct: 6,
+    });
     const created = await apiFetch("/api/jobs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -525,22 +597,45 @@ async function launchJob() {
     const jobId = created.job_id;
     const specName = created.spec_name;
 
-    // Upload each image individually to GCS via Cloud Run
-    for (let i = 0; i < state.files.length; i++) {
-      const entry = state.files[i];
-      const pct = 8 + ((i + 1) / state.files.length) * 14;
-      setProgress(
-        true,
-        `Envoi des images vers GCS (${i + 1}/${state.files.length})...`,
+    for (let i = 0; i < state.queue.length; i++) {
+      const item = state.queue[i];
+      const pct = 8 + ((i + 1) / state.queue.length) * 14;
+      setBanner(true, {
+        badgeText: "Envoi",
+        badgeCls: "badge-info",
+        label:
+          item.kind === "reuse"
+            ? `Copie GCS de l'originale (${i + 1}/${state.queue.length})...`
+            : `Envoi des images (${i + 1}/${state.queue.length})...`,
         pct,
-        entry.file.name,
-      );
-      const q = encodeURIComponent(entry.file.name);
-      await apiFetch(`/api/jobs/${encodeURIComponent(specName)}/${encodeURIComponent(jobId)}/inputs?filename=${q}`, {
-        method: "POST",
-        headers: { "Content-Type": entry.file.type || "application/octet-stream" },
-        body: entry.file,
+        detail: item.name,
       });
+
+      if (item.kind === "reuse") {
+        await apiFetch(
+          `/api/jobs/${encodeURIComponent(specName)}/${encodeURIComponent(jobId)}/reuse`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              source_spec: item.sourceRef.spec_name,
+              source_job_id: item.sourceRef.job_id,
+              source_rel_file: item.sourceRef.rel_file,
+              filename: item.sourceRef.filename,
+            }),
+          },
+        );
+      } else {
+        const q = encodeURIComponent(item.name);
+        await apiFetch(
+          `/api/jobs/${encodeURIComponent(specName)}/${encodeURIComponent(jobId)}/inputs?filename=${q}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": item.file.type || "application/octet-stream" },
+            body: item.file,
+          },
+        );
+      }
     }
 
     const payload = {
@@ -559,14 +654,16 @@ async function launchJob() {
       lora_gcs_uri: $("checkpoint-select").value,
     };
 
-    setProgress(
-      true,
-      payload.auto_prompt && !payload.prompt_override
-        ? "Analyse Gemini Vision & soumission du job GPU L4 Spot..."
-        : "Soumission du job GPU Cloud Batch L4 Spot...",
-      24,
-      `Job ${jobId}`,
-    );
+    setBanner(true, {
+      badgeText: "Lancement",
+      badgeCls: "badge-info",
+      label:
+        payload.auto_prompt && !payload.prompt_override
+          ? "Analyse Gemini Vision & démarrage GPU L4 Spot..."
+          : "Démarrage du job Cloud Batch L4 Spot...",
+      pct: 24,
+      detail: `${f.level_label} (${f.title})`,
+    });
 
     const submitted = await apiFetch(
       `/api/jobs/${encodeURIComponent(specName)}/${encodeURIComponent(jobId)}/submit`,
@@ -581,365 +678,602 @@ async function launchJob() {
       showAlert(`Avertissement auto-prompt : ${submitted.prompt_warnings.join(" | ")}`, "warn");
     }
 
-    await openJob(specName, jobId, true);
-    await loadHistory();
+    clearQueue();
+    startTrackingJob(specName, jobId);
   } catch (err) {
     showAlert(`Échec du lancement : ${err.message}`, "err");
-    setProgress(false);
+    setBanner(false);
   } finally {
     state.isLaunching = false;
     updateLaunchSummary();
   }
 }
 
-/* -------------------------------------------------------------------------
- * Job Polling, Results Rendering & History
- * ------------------------------------------------------------------------- */
-function stopPolling() {
-  if (state.pollTimer !== null) {
-    clearInterval(state.pollTimer);
-    state.pollTimer = null;
-  }
-}
-
-async function openJob(specName, jobId, autoPoll = true) {
+function startTrackingJob(specName, jobId) {
   stopPolling();
-  state.activeJob = { specName, jobId, data: null };
-  await fetchAndRenderActiveJob();
-
-  if (
-    autoPoll &&
-    state.activeJob &&
-    state.activeJob.data &&
-    !["SUCCEEDED", "FAILED"].includes(state.activeJob.data.state)
-  ) {
-    state.pollTimer = setInterval(async () => {
-      await fetchAndRenderActiveJob();
-      const st = state.activeJob && state.activeJob.data ? state.activeJob.data.state : "";
-      if (["SUCCEEDED", "FAILED"].includes(st)) {
-        stopPolling();
-        await loadHistory();
-      }
-    }, 8000);
-  }
+  state.trackedJob = { specName, jobId, completedCount: 0 };
+  pollTrackedJob();
+  state.pollTimer = setInterval(pollTrackedJob, 8000);
 }
 
-async function fetchAndRenderActiveJob() {
-  if (!state.activeJob) return;
-  const { specName, jobId } = state.activeJob;
+async function pollTrackedJob() {
+  if (!state.trackedJob) return;
+  const { specName, jobId } = state.trackedJob;
   try {
     const data = await apiFetch(
       `/api/jobs/${encodeURIComponent(specName)}/${encodeURIComponent(jobId)}`,
     );
-    state.activeJob.data = data;
-    renderJobResults(data);
+    const meta = stateMeta(data.state);
+    const expected = (data.config && data.config.expected_count) || 0;
+    const done = data.completed_count || 0;
+
+    // Refresh gallery progressively whenever new stylized images arrive
+    if (done > state.trackedJob.completedCount) {
+      state.trackedJob.completedCount = done;
+      await refreshGallery(false);
+    }
+
+    if (["QUEUED", "SCHEDULED", "RUNNING"].includes(data.state)) {
+      let pct = meta.pct;
+      if (data.state === "RUNNING" && expected > 0 && done > 0) {
+        pct = 65 + (done / expected) * 32;
+      }
+      const lastEv = (data.events || []).slice(-1)[0];
+      setBanner(true, {
+        badgeText: meta.label,
+        badgeCls: meta.cls,
+        label: `${data.filter_title || specName} — ${done}/${expected || "?"} image(s) prête(s)`,
+        pct,
+        detail: lastEv
+          ? lastEv.description
+          : "Les images apparaîtront automatiquement dans la galerie ci-dessous.",
+      });
+    } else if (data.state === "SUCCEEDED") {
+      stopPolling();
+      await refreshGallery(false);
+      setBanner(true, {
+        badgeText: "Terminé",
+        badgeCls: "badge-ok",
+        label: `Traitement terminé — ${done} image(s) ajoutée(s) à ta galerie !`,
+        pct: 100,
+        detail: `${data.filter_title || specName}`,
+        closable: true,
+      });
+    } else if (data.state === "FAILED") {
+      stopPolling();
+      const lastEv = (data.events || []).slice(-1)[0];
+      setBanner(true, {
+        badgeText: "Échec",
+        badgeCls: "badge-err",
+        label: `Le traitement GPU a échoué (${jobId})`,
+        pct: 100,
+        detail: lastEv ? lastEv.description : "Consulte Cloud Logging sur amazonia-sim.",
+        closable: true,
+      });
+    }
   } catch (err) {
-    showAlert(`Erreur suivi du job ${jobId} : ${err.message}`, "err");
+    // Non-fatal during polling
+    setBanner(true, {
+      badgeText: "Suivi",
+      badgeCls: "badge-warn",
+      label: `Reconnexion au suivi du job ${jobId}...`,
+      pct: 50,
+      detail: err.message,
+      closable: true,
+    });
   }
 }
 
-function renderJobResults(data) {
-  const section = $("results-section");
-  section.classList.remove("hidden");
-
-  const meta = stateMeta(data.state);
-  $("results-title").textContent = `3. Résultats — ${data.filter_title || data.spec_name}`;
-
-  const cfg = data.config || {};
-  const parts = [
-    `Job ${data.job_id}`,
-    `Statut : ${meta.label}`,
-    cfg.mode ? `Mode : ${cfg.mode}` : "",
-    cfg.lora_scale ? `LoRA : ${cfg.lora_scale}` : "",
-    cfg.strengths && cfg.strengths.length ? `Niveaux : ${cfg.strengths.join(", ")}` : "",
-    `${data.completed_count || 0}/${cfg.expected_count || data.completed_count || "?"} image(s)`,
-  ].filter(Boolean);
-  $("results-meta").textContent = parts.join(" • ");
-
-  // Progress bar synced with Cloud Batch status
-  if (["QUEUED", "SCHEDULED", "RUNNING"].includes(data.state)) {
-    let pct = meta.pct;
-    if (data.state === "RUNNING" && cfg.expected_count > 0 && data.completed_count > 0) {
-      pct = 65 + (data.completed_count / cfg.expected_count) * 32;
-    }
-    const lastEv = (data.events || []).slice(-1)[0];
-    setProgress(
-      true,
-      `${meta.label} (${data.job_id})`,
-      pct,
-      lastEv ? lastEv.description : "Actualisation automatique toutes les 8 secondes...",
-    );
-  } else if (data.state === "SUCCEEDED") {
-    setProgress(false);
-  } else if (data.state === "FAILED") {
-    const lastEv = (data.events || []).slice(-1)[0];
-    setProgress(
-      true,
-      `Le job GPU a échoué (${data.job_id})`,
-      100,
-      lastEv ? lastEv.description : "Vérifie Cloud Logging sur amazonia-sim.",
-    );
+/* -------------------------------------------------------------------------
+ * Bloc 2 : Persistent Gallery (Originals + All Filtered Variants)
+ * ------------------------------------------------------------------------- */
+async function refreshGallery(showSpinner = true) {
+  const btn = $("refresh-gallery-btn");
+  if (showSpinner) {
+    btn.disabled = true;
+    btn.textContent = "Chargement...";
   }
-
-  // Status events strip
-  const evBox = $("results-events");
-  evBox.innerHTML = "";
-  const stateBadge = document.createElement("span");
-  stateBadge.className = `badge ${meta.cls}`;
-  stateBadge.textContent = meta.label;
-  evBox.appendChild(stateBadge);
-  if (data.create_time) {
-    const t = document.createElement("span");
-    t.className = "badge badge-muted";
-    t.textContent = `Créé : ${formatIsoDate(data.create_time)}`;
-    evBox.appendChild(t);
-  }
-  evBox.classList.remove("hidden");
-
-  // Gallery link & Download All button
-  const galleryLink = $("open-gallery-link");
-  if (data.gallery_url) {
-    galleryLink.href = data.gallery_url;
-    galleryLink.classList.remove("hidden");
-  } else {
-    galleryLink.classList.add("hidden");
-  }
-
-  const allVariants = [];
-  for (const rec of data.records || []) {
-    for (const v of rec.variants || []) {
-      allVariants.push(v);
+  try {
+    const payload = await apiFetch("/api/gallery");
+    applyGalleryPayload(payload);
+  } catch (err) {
+    showAlert(`Impossible de charger la galerie : ${err.message}`, "err");
+  } finally {
+    if (showSpinner) {
+      btn.disabled = false;
+      btn.textContent = "Rafraîchir";
     }
   }
-  $("download-all-btn").classList.toggle("hidden", allVariants.length === 0);
+}
 
-  // Render image comparison rows
-  const container = $("results-container");
+function applyGalleryPayload(payload) {
+  state.gallery = payload || {
+    originals: [],
+    active_jobs: [],
+    stats: { originals_count: 0, variants_count: 0, hidden_total_count: 0 },
+  };
+  const stats = state.gallery.stats || {};
+  const visOrig = (state.gallery.originals || []).filter((o) => !o.hidden).length;
+  const visVars = (state.gallery.originals || []).reduce(
+    (acc, o) => acc + (o.hidden ? 0 : (o.variants || []).filter((v) => !v.hidden).length),
+    0,
+  );
+  $("gallery-stats").textContent = `${visOrig} originale(s) • ${visVars} image(s) filtrée(s)`;
+  $("show-hidden-label").textContent = `Masquées (${stats.hidden_total_count || 0})`;
+  renderGallery();
+}
+
+function variantMatchesFilter(v) {
+  if (!state.showHidden && v.hidden) return false;
+  if (state.galleryFilter === "originals") return false;
+  if (state.galleryFilter === "level_1") return Number(v.level) === 1;
+  if (state.galleryFilter === "level_2") return Number(v.level) === 2;
+  return true;
+}
+
+function buildItemDescriptorFromOriginal(orig) {
+  return {
+    id: orig.id,
+    kind: "original",
+    title: `Originale — ${orig.filename}`,
+    badge: "Originale",
+    badgeCls: "badge-orig",
+    sub: orig.width && orig.height ? `${orig.width}×${orig.height}` : orig.filename,
+    prompt: "",
+    thumbUrl: orig.thumb_url,
+    fullUrl: orig.full_url,
+    downloadUrl: orig.download_url,
+    downloadFilename: orig.filename,
+    hidden: Boolean(orig.hidden),
+    canHide: true,
+    originalObj: orig,
+  };
+}
+
+function buildItemDescriptorFromCanny(orig) {
+  if (!orig.canny) return null;
+  return {
+    id: orig.canny.id,
+    kind: "canny",
+    title: `Contours Canny — ${orig.filename}`,
+    badge: "Canny",
+    badgeCls: "badge-muted",
+    sub: "Structure extraite",
+    prompt: "",
+    thumbUrl: orig.canny.thumb_url,
+    fullUrl: orig.canny.full_url,
+    downloadUrl: orig.canny.download_url,
+    downloadFilename: orig.canny.download_filename,
+    hidden: false,
+    canHide: false,
+    originalObj: orig,
+  };
+}
+
+function buildItemDescriptorFromVariant(orig, v) {
+  return {
+    id: v.id,
+    kind: "variant",
+    title: `${v.level_label} — ${orig.filename}`,
+    badge: variantBadgeText(v),
+    badgeCls: Number(v.level) === 2 ? "badge-ok" : "badge-info",
+    sub: variantMetaLine(v),
+    prompt: v.prompt || "",
+    thumbUrl: v.thumb_url,
+    fullUrl: v.full_url,
+    downloadUrl: v.download_url,
+    downloadFilename: v.download_filename || v.filename,
+    hidden: Boolean(v.hidden),
+    canHide: true,
+    originalObj: orig,
+  };
+}
+
+function renderGallery() {
+  const container = $("gallery-container");
   container.innerHTML = "";
-  if (!data.records || !data.records.length) {
+  state.visibleItemsIndex = [];
+
+  const allOriginals = state.gallery.originals || [];
+  const visibleOriginals = allOriginals.filter((o) => state.showHidden || !o.hidden);
+
+  if (!visibleOriginals.length) {
     const empty = document.createElement("div");
     empty.className = "hint";
-    empty.textContent =
-      data.state === "FAILED"
-        ? "Aucune image générée pour ce job."
-        : "En attente des premières images stylisées par le GPU L4 Spot...";
+    empty.textContent = allOriginals.length
+      ? "Toutes les images sont actuellement masquées. Coche « Masquées » pour les afficher."
+      : "Aucune image pour le moment. Charge une image ci-dessus pour appliquer ton premier filtre !";
     container.appendChild(empty);
+    updateSelectionToolbar();
     return;
   }
 
-  for (const rec of data.records) {
-    const block = document.createElement("article");
-    block.className = "result-item";
+  if (state.galleryView === "grouped") {
+    renderGroupedGallery(container, visibleOriginals);
+  } else {
+    renderFlatGridGallery(container, visibleOriginals);
+  }
 
+  if (!state.visibleItemsIndex.length) {
+    const empty = document.createElement("div");
+    empty.className = "hint";
+    empty.textContent = "Aucune image ne correspond à ce filtre.";
+    container.appendChild(empty);
+  }
+
+  updateSelectionToolbar();
+}
+
+function renderGroupedGallery(container, originals) {
+  for (const orig of originals) {
+    const variants = (orig.variants || []).filter(variantMatchesFilter);
+    const includeOriginalTile = state.galleryFilter !== "filtered";
+
+    // Skip rows that have nothing to show under current filter (e.g. "Niveau 2" filter on a N1-only image)
+    if (
+      (state.galleryFilter === "level_1" ||
+        state.galleryFilter === "level_2" ||
+        state.galleryFilter === "filtered") &&
+      variants.length === 0
+    ) {
+      continue;
+    }
+
+    const groupEl = document.createElement("article");
+    groupEl.className = `orig-group${orig.hidden ? " is-hidden" : ""}`;
+
+    // Header
     const head = document.createElement("div");
-    head.className = "result-item-head";
+    head.className = "orig-group-head";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "orig-group-title";
     const strong = document.createElement("strong");
-    strong.textContent = rec.source_filename || "Image";
-    const promptSpan = document.createElement("span");
-    promptSpan.className = "hint";
-    promptSpan.textContent = rec.prompt || "";
-    head.append(strong, promptSpan);
+    strong.textContent = orig.filename;
+    const counts = [];
+    const n1 = (orig.variants || []).filter((v) => !v.hidden && Number(v.level) === 1).length;
+    const n2 = (orig.variants || []).filter((v) => !v.hidden && Number(v.level) === 2).length;
+    if (n1) counts.push(`${n1} N1`);
+    if (n2) counts.push(`${n2} N2`);
+    const other = (orig.variants || []).filter(
+      (v) => !v.hidden && Number(v.level) !== 1 && Number(v.level) !== 2,
+    ).length;
+    if (other) counts.push(`${other} autre(s)`);
+    const metaSpan = document.createElement("span");
+    metaSpan.className = "hint";
+    metaSpan.textContent = counts.length ? counts.join(" • ") : "Aucune variante active";
+    titleWrap.append(strong, metaSpan);
 
+    const actions = document.createElement("div");
+    actions.className = "row-gap";
+
+    const reuseBtn = document.createElement("button");
+    reuseBtn.type = "button";
+    reuseBtn.className = "btn btn-ghost btn-xs";
+    reuseBtn.textContent = "↻ Réutiliser";
+    reuseBtn.title = "Ajouter cette originale dans le bloc « Appliquer un filtre »";
+    reuseBtn.addEventListener("click", () => addReusedOriginal(orig));
+    actions.appendChild(reuseBtn);
+
+    if (variants.length > 0) {
+      const zipBtn = document.createElement("button");
+      zipBtn.type = "button";
+      zipBtn.className = "btn btn-ghost btn-xs";
+      zipBtn.textContent = `ZIP (${variants.length})`;
+      zipBtn.title = "Télécharger toutes les versions filtrées visibles de cette photo";
+      const groupItems = variants.map((v) => buildItemDescriptorFromVariant(orig, v));
+      zipBtn.addEventListener("click", () =>
+        downloadItemsAsZip(groupItems, `${orig.filename.replace(/\.[^.]+$/, "")}_filtrees.zip`, zipBtn),
+      );
+      actions.appendChild(zipBtn);
+    }
+
+    const hideOrigBtn = document.createElement("button");
+    hideOrigBtn.type = "button";
+    hideOrigBtn.className = "btn btn-subtle btn-xs";
+    hideOrigBtn.textContent = orig.hidden ? "Réafficher" : "Masquer";
+    hideOrigBtn.addEventListener("click", () => toggleVisibility(orig.id, !orig.hidden));
+    actions.appendChild(hideOrigBtn);
+
+    head.append(titleWrap, actions);
+
+    // Tiles
     const grid = document.createElement("div");
-    grid.className = "result-grid";
+    grid.className = "tiles-grid";
 
-    // Original cell
-    grid.appendChild(
-      buildResultCell({
-        label: "Original",
-        imgUrl: rec.original_url,
-        subText: rec.width && rec.height ? `${rec.width}×${rec.height}` : "",
-        downloadUrl: null,
-        filename: rec.source_filename,
-      }),
-    );
-
-    // Optional Canny cell
-    if (rec.canny_url) {
-      grid.appendChild(
-        buildResultCell({
-          label: "Contours Canny",
-          imgUrl: rec.canny_url,
-          subText: "Structure",
-          downloadUrl: null,
-          filename: `${rec.source_filename} (Canny)`,
-        }),
-      );
+    if (includeOriginalTile) {
+      const desc = buildItemDescriptorFromOriginal(orig);
+      const idx = state.visibleItemsIndex.push(desc) - 1;
+      grid.appendChild(buildGalleryTile(desc, idx, false));
     }
 
-    // Stylized variants
-    for (const variant of rec.variants || []) {
-      grid.appendChild(
-        buildResultCell({
-          label: variant.label || `Niveau ${variant.strength}`,
-          imgUrl: variant.preview_url,
-          subText: variant.filename,
-          downloadUrl: variant.download_url,
-          filename: variant.filename,
-        }),
-      );
+    if (state.showCanny && orig.canny && state.galleryFilter !== "originals") {
+      const cannyDesc = buildItemDescriptorFromCanny(orig);
+      if (cannyDesc) {
+        const idx = state.visibleItemsIndex.push(cannyDesc) - 1;
+        grid.appendChild(buildGalleryTile(cannyDesc, idx, false));
+      }
     }
 
-    block.append(head, grid);
-    container.appendChild(block);
+    for (const v of variants) {
+      const desc = buildItemDescriptorFromVariant(orig, v);
+      const idx = state.visibleItemsIndex.push(desc) - 1;
+      grid.appendChild(buildGalleryTile(desc, idx, false));
+    }
+
+    groupEl.append(head, grid);
+    container.appendChild(groupEl);
   }
 }
 
-function buildResultCell({ label, imgUrl, subText, downloadUrl, filename }) {
-  const cell = document.createElement("div");
-  cell.className = "result-cell";
+function renderFlatGridGallery(container, originals) {
+  const grid = document.createElement("div");
+  grid.className = "tiles-grid";
 
-  const lbl = document.createElement("div");
-  lbl.className = "result-cell-label";
-  lbl.textContent = label;
+  for (const orig of originals) {
+    if (state.galleryFilter === "all" || state.galleryFilter === "originals") {
+      const desc = buildItemDescriptorFromOriginal(orig);
+      const idx = state.visibleItemsIndex.push(desc) - 1;
+      grid.appendChild(buildGalleryTile(desc, idx, true));
+    }
+    if (state.showCanny && orig.canny && state.galleryFilter !== "originals") {
+      const cannyDesc = buildItemDescriptorFromCanny(orig);
+      if (cannyDesc) {
+        const idx = state.visibleItemsIndex.push(cannyDesc) - 1;
+        grid.appendChild(buildGalleryTile(cannyDesc, idx, true));
+      }
+    }
+    for (const v of (orig.variants || []).filter(variantMatchesFilter)) {
+      const desc = buildItemDescriptorFromVariant(orig, v);
+      const idx = state.visibleItemsIndex.push(desc) - 1;
+      grid.appendChild(buildGalleryTile(desc, idx, true));
+    }
+  }
 
+  container.appendChild(grid);
+}
+
+function buildGalleryTile(item, visibleIdx, showFilenameInMeta) {
+  const tile = document.createElement("div");
+  const isSelected = state.selectedIds.has(item.id);
+  tile.className = [
+    "tile",
+    item.kind === "original" ? "tile-original" : "",
+    isSelected ? "tile-selected" : "",
+    item.hidden ? "tile-hidden" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const top = document.createElement("div");
+  top.className = "tile-top";
+
+  const badge = document.createElement("span");
+  badge.className = `badge ${item.badgeCls}`;
+  badge.textContent = item.badge;
+
+  const chk = document.createElement("input");
+  chk.type = "checkbox";
+  chk.className = "tile-check";
+  chk.checked = isSelected;
+  chk.title = "Sélectionner pour téléchargement ZIP";
+  chk.addEventListener("change", () => {
+    if (chk.checked) {
+      state.selectedIds.add(item.id);
+    } else {
+      state.selectedIds.delete(item.id);
+    }
+    tile.classList.toggle("tile-selected", chk.checked);
+    updateSelectionToolbar();
+  });
+  top.append(badge, chk);
+
+  const imgWrap = document.createElement("div");
+  imgWrap.className = "tile-img-wrap";
   const img = document.createElement("img");
-  img.src = imgUrl;
-  img.alt = filename || label;
+  img.src = item.thumbUrl;
+  img.alt = item.title;
   img.loading = "lazy";
-  img.addEventListener("click", () => openLightbox(imgUrl, `${label} — ${filename || ""}`, downloadUrl));
+  imgWrap.addEventListener("click", () => openLightbox(visibleIdx));
+  imgWrap.appendChild(img);
 
-  const foot = document.createElement("div");
-  foot.className = "result-cell-foot";
-  const sub = document.createElement("span");
-  sub.className = "hint";
-  sub.textContent = subText || "";
-  foot.appendChild(sub);
+  const meta = document.createElement("div");
+  meta.className = "tile-meta";
+  meta.textContent = showFilenameInMeta
+    ? `${item.originalObj.filename} • ${item.sub}`
+    : item.sub;
+  meta.title = meta.textContent;
 
-  if (downloadUrl) {
-    const a = document.createElement("a");
-    a.href = downloadUrl;
-    a.download = filename || "stylized.png";
-    a.className = "btn btn-primary btn-xs";
-    a.textContent = "Télécharger";
-    foot.appendChild(a);
+  const actions = document.createElement("div");
+  actions.className = "tile-actions";
+
+  const leftBtns = document.createElement("div");
+  leftBtns.className = "row-gap";
+
+  const dl = document.createElement("a");
+  dl.href = item.downloadUrl;
+  dl.download = item.downloadFilename;
+  dl.className = "btn btn-primary btn-xs";
+  dl.textContent = "Télécharger";
+  leftBtns.appendChild(dl);
+
+  if (showFilenameInMeta && item.kind === "original") {
+    const reuse = document.createElement("button");
+    reuse.type = "button";
+    reuse.className = "btn btn-ghost btn-xs";
+    reuse.textContent = "↻";
+    reuse.title = "Réutiliser cette originale";
+    reuse.addEventListener("click", () => addReusedOriginal(item.originalObj));
+    leftBtns.appendChild(reuse);
+  }
+  actions.appendChild(leftBtns);
+
+  if (item.canHide) {
+    const hideBtn = document.createElement("button");
+    hideBtn.type = "button";
+    hideBtn.className = "btn btn-subtle btn-xs";
+    hideBtn.textContent = item.hidden ? "Réafficher" : "Masquer";
+    hideBtn.addEventListener("click", () => toggleVisibility(item.id, !item.hidden));
+    actions.appendChild(hideBtn);
   }
 
-  cell.append(lbl, img, foot);
-  return cell;
+  tile.append(top, imgWrap, meta, actions);
+  return tile;
 }
 
-async function downloadAllAsZip() {
-  if (!state.activeJob || !state.activeJob.data) return;
-  const btn = $("download-all-btn");
-  const variants = [];
-  for (const rec of state.activeJob.data.records || []) {
-    for (const v of rec.variants || []) {
-      variants.push(v);
-    }
-  }
-  if (!variants.length) return;
+function updateSelectionToolbar() {
+  // Keep only selected IDs that are currently visible
+  const visibleMap = new Map(state.visibleItemsIndex.map((it) => [it.id, it]));
+  const selectedVisible = [...state.selectedIds].filter((id) => visibleMap.has(id));
+  const dlBtn = $("download-zip-btn");
+  const clearSelBtn = $("clear-selection-btn");
 
-  btn.disabled = true;
-  const origLabel = btn.textContent;
+  if (selectedVisible.length > 0) {
+    clearSelBtn.classList.remove("hidden");
+    dlBtn.disabled = false;
+    dlBtn.textContent = `Télécharger sélection (${selectedVisible.length}) .zip`;
+    return;
+  }
+
+  clearSelBtn.classList.add("hidden");
+  const defaultZipItems = getDefaultZipItems();
+  dlBtn.disabled = defaultZipItems.length === 0;
+  dlBtn.textContent =
+    defaultZipItems.length > 0
+      ? `Tout télécharger (${defaultZipItems.length}) .zip`
+      : "Télécharger (.zip)";
+}
+
+function getDefaultZipItems() {
+  if (state.galleryFilter === "originals") {
+    return state.visibleItemsIndex.filter((it) => it.kind === "original");
+  }
+  const filtered = state.visibleItemsIndex.filter((it) => it.kind === "variant");
+  return filtered.length ? filtered : state.visibleItemsIndex;
+}
+
+async function toggleVisibility(itemId, hidden) {
+  clearAlert();
+  try {
+    await apiFetch("/api/gallery/visibility", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: itemId, hidden }),
+    });
+    if (hidden) {
+      state.selectedIds.delete(itemId);
+    }
+    const wasLightboxOpen = !$("lightbox").classList.contains("hidden");
+    const openId =
+      wasLightboxOpen && state.visibleItemsIndex[state.lightboxIdx]
+        ? state.visibleItemsIndex[state.lightboxIdx].id
+        : null;
+
+    await refreshGallery(false);
+
+    if (wasLightboxOpen) {
+      const nextIdx = state.visibleItemsIndex.findIndex((it) => it.id === openId);
+      if (nextIdx >= 0) {
+        openLightbox(nextIdx);
+      } else {
+        closeLightbox();
+      }
+    }
+  } catch (err) {
+    showAlert(`Impossible de modifier la visibilité : ${err.message}`, "err");
+  }
+}
+
+async function downloadItemsAsZip(items, zipName, buttonEl) {
+  if (!items.length) return;
+  const origLabel = buttonEl.textContent;
+  buttonEl.disabled = true;
   try {
     const entries = [];
-    for (let i = 0; i < variants.length; i++) {
-      btn.textContent = `Préparation ZIP (${i + 1}/${variants.length})...`;
-      const resp = await fetch(variants[i].preview_url);
-      if (!resp.ok) throw new Error(`Téléchargement échoué pour ${variants[i].filename}`);
+    const usedNames = new Set();
+    for (let i = 0; i < items.length; i++) {
+      buttonEl.textContent = `ZIP ${i + 1}/${items.length}...`;
+      const resp = await fetch(items[i].fullUrl);
+      if (!resp.ok) throw new Error(`Échec téléchargement de ${items[i].downloadFilename}`);
       const buf = new Uint8Array(await resp.arrayBuffer());
-      entries.push({ name: variants[i].filename || `image_${i + 1}.png`, bytes: buf });
+      let name = items[i].downloadFilename || `image_${i + 1}.png`;
+      if (usedNames.has(name)) {
+        const dot = name.lastIndexOf(".");
+        const stem = dot > 0 ? name.slice(0, dot) : name;
+        const ext = dot > 0 ? name.slice(dot) : ".png";
+        let n = 2;
+        while (usedNames.has(`${stem}_${n}${ext}`)) n++;
+        name = `${stem}_${n}${ext}`;
+      }
+      usedNames.add(name);
+      entries.push({ name, bytes: buf });
     }
     const zipBlob = buildStoreZip(entries);
     const url = URL.createObjectURL(zipBlob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${state.activeJob.jobId}_stylized.zip`;
+    a.download = zipName;
     document.body.appendChild(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 5000);
   } catch (err) {
-    showAlert(`Impossible de créer le ZIP : ${err.message}`, "err");
+    showAlert(`Impossible de créer l'archive ZIP : ${err.message}`, "err");
   } finally {
-    btn.disabled = false;
-    btn.textContent = origLabel;
-  }
-}
-
-async function loadHistory() {
-  const list = $("history-list");
-  try {
-    const data = await apiFetch("/api/jobs");
-    const jobs = data.jobs || [];
-    list.innerHTML = "";
-    if (!jobs.length) {
-      const empty = document.createElement("div");
-      empty.className = "hint";
-      empty.textContent = "Aucun traitement enregistré pour l'instant.";
-      list.appendChild(empty);
-      return;
-    }
-
-    for (const job of jobs) {
-      const row = document.createElement("div");
-      row.className = "history-row";
-      if (state.activeJob && state.activeJob.jobId === job.job_id) {
-        row.classList.add("active-job");
-      }
-
-      const main = document.createElement("div");
-      main.className = "history-main";
-      const title = document.createElement("strong");
-      title.textContent = job.filter_title || job.spec_name;
-      const sub = document.createElement("span");
-      sub.className = "hint";
-      sub.textContent = `${job.job_id}${job.mode ? ` • ${job.mode}` : ""} • ${formatIsoDate(job.create_time)}`;
-      main.append(title, sub);
-
-      const right = document.createElement("div");
-      right.className = "row-gap";
-      const m = stateMeta(job.state);
-      const badge = document.createElement("span");
-      badge.className = `badge ${m.cls}`;
-      badge.textContent = m.label;
-
-      const viewBtn = document.createElement("button");
-      viewBtn.type = "button";
-      viewBtn.className = "btn btn-ghost btn-sm";
-      viewBtn.textContent = "Ouvrir";
-      viewBtn.addEventListener("click", () => {
-        openJob(job.spec_name, job.job_id, !["SUCCEEDED", "FAILED"].includes(job.state));
-        $("results-section").scrollIntoView({ behavior: "smooth" });
-      });
-
-      right.append(badge, viewBtn);
-      row.append(main, right);
-      list.appendChild(row);
-    }
-  } catch (err) {
-    list.innerHTML = "";
-    const msg = document.createElement("div");
-    msg.className = "hint";
-    msg.textContent = `Impossible de charger l'historique : ${err.message}`;
-    list.appendChild(msg);
+    buttonEl.disabled = false;
+    buttonEl.textContent = origLabel;
+    updateSelectionToolbar();
   }
 }
 
 /* -------------------------------------------------------------------------
- * Lightbox
+ * Fullscreen Lightbox with ← / → Navigation
  * ------------------------------------------------------------------------- */
-function openLightbox(imgUrl, caption, downloadUrl) {
-  $("lightbox-img").src = imgUrl;
-  $("lightbox-caption").textContent = caption;
+function openLightbox(idx) {
+  if (idx < 0 || idx >= state.visibleItemsIndex.length) return;
+  state.lightboxIdx = idx;
+  const item = state.visibleItemsIndex[idx];
+  $("lightbox-img").src = item.fullUrl;
+  $("lightbox-img").alt = item.title;
+  $("lightbox-caption").textContent = item.title;
+  $("lightbox-sub").textContent = `${item.badge} • ${item.sub}`;
+  $("lightbox-counter").textContent = `${idx + 1} / ${state.visibleItemsIndex.length}`;
+
   const dl = $("lightbox-download");
-  if (downloadUrl) {
-    dl.href = downloadUrl;
-    dl.classList.remove("hidden");
+  dl.href = item.downloadUrl;
+  dl.download = item.downloadFilename;
+
+  const hideBtn = $("lightbox-hide-btn");
+  hideBtn.classList.toggle("hidden", !item.canHide);
+  hideBtn.textContent = item.hidden ? "Réafficher" : "Masquer";
+
+  const promptEl = $("lightbox-prompt");
+  if (item.prompt) {
+    promptEl.textContent = `Prompt : ${item.prompt}`;
+    promptEl.classList.remove("hidden");
   } else {
-    dl.classList.add("hidden");
+    promptEl.classList.add("hidden");
   }
+
+  $("lightbox-prev").disabled = state.visibleItemsIndex.length <= 1;
+  $("lightbox-next").disabled = state.visibleItemsIndex.length <= 1;
   $("lightbox").classList.remove("hidden");
+}
+
+function stepLightbox(delta) {
+  const n = state.visibleItemsIndex.length;
+  if (!n) return;
+  openLightbox((state.lightboxIdx + delta + n) % n);
 }
 
 function closeLightbox() {
   $("lightbox").classList.add("hidden");
   $("lightbox-img").src = "";
+  state.lightboxIdx = -1;
 }
 
 /* -------------------------------------------------------------------------
- * Bootstrap & Event Bindings
+ * Event Bindings & Init
  * ------------------------------------------------------------------------- */
 function init() {
   const savedUrl = localStorage.getItem(STORAGE_KEYS.apiUrl) || DEFAULT_API_URL;
@@ -964,6 +1298,8 @@ function init() {
     setConnectedUi(false);
   });
 
+  $("dismiss-banner-btn").addEventListener("click", () => setBanner(false));
+
   // Dropzone
   const dz = $("dropzone");
   const fileInput = $("file-input");
@@ -975,7 +1311,7 @@ function init() {
     }
   });
   fileInput.addEventListener("change", () => {
-    if (fileInput.files && fileInput.files.length) addFiles(fileInput.files);
+    if (fileInput.files && fileInput.files.length) addLocalFiles(fileInput.files);
     fileInput.value = "";
   });
   dz.addEventListener("dragover", (ev) => {
@@ -986,11 +1322,11 @@ function init() {
   dz.addEventListener("drop", (ev) => {
     ev.preventDefault();
     dz.classList.remove("drag-over");
-    if (ev.dataTransfer && ev.dataTransfer.files) addFiles(ev.dataTransfer.files);
+    if (ev.dataTransfer && ev.dataTransfer.files) addLocalFiles(ev.dataTransfer.files);
   });
-  $("clear-files-btn").addEventListener("click", clearAllFiles);
+  $("clear-files-btn").addEventListener("click", clearQueue);
 
-  // Mode buttons & settings
+  // Mode & Settings
   for (const btn of document.querySelectorAll(".mode-btn")) {
     btn.addEventListener("click", () => selectMode(btn.dataset.mode));
   }
@@ -1002,9 +1338,10 @@ function init() {
   $("preset-single-btn").addEventListener("click", () => {
     const f = getSelectedFilter();
     const defs = f && f.defaults ? f.defaults[state.selectedMode] : null;
-    const mid = defs && defs.strengths && defs.strengths.length
-      ? defs.strengths[Math.floor(defs.strengths.length / 2)]
-      : 0.45;
+    const mid =
+      defs && defs.strengths && defs.strengths.length
+        ? defs.strengths[Math.floor(defs.strengths.length / 2)]
+        : 0.45;
     $("strengths-input").value = Number(mid).toFixed(2);
     updateLaunchSummary();
   });
@@ -1015,25 +1352,73 @@ function init() {
     $("strengths-input").value = list.map((v) => Number(v).toFixed(2)).join(", ");
     updateLaunchSummary();
   });
-
   $("random-seed-btn").addEventListener("click", () => {
     $("seed-input").value = String(Math.floor(Math.random() * 999999));
   });
-
   $("run-btn").addEventListener("click", launchJob);
-  $("refresh-job-btn").addEventListener("click", fetchAndRenderActiveJob);
-  $("refresh-history-btn").addEventListener("click", loadHistory);
-  $("download-all-btn").addEventListener("click", downloadAllAsZip);
 
+  // Gallery Toolbar
+  for (const pill of document.querySelectorAll("#filter-pills .pill")) {
+    pill.addEventListener("click", () => {
+      state.galleryFilter = pill.dataset.gfilter;
+      for (const p of document.querySelectorAll("#filter-pills .pill")) {
+        p.classList.toggle("active", p === pill);
+      }
+      renderGallery();
+    });
+  }
+  for (const seg of document.querySelectorAll(".seg-btn")) {
+    seg.addEventListener("click", () => {
+      state.galleryView = seg.dataset.view;
+      for (const s of document.querySelectorAll(".seg-btn")) {
+        s.classList.toggle("active", s === seg);
+      }
+      renderGallery();
+    });
+  }
+  $("show-canny-toggle").addEventListener("change", (ev) => {
+    state.showCanny = ev.target.checked;
+    renderGallery();
+  });
+  $("show-hidden-toggle").addEventListener("change", (ev) => {
+    state.showHidden = ev.target.checked;
+    renderGallery();
+  });
+  $("refresh-gallery-btn").addEventListener("click", () => refreshGallery(true));
+  $("clear-selection-btn").addEventListener("click", () => {
+    state.selectedIds.clear();
+    renderGallery();
+  });
+  $("download-zip-btn").addEventListener("click", () => {
+    const visibleMap = new Map(state.visibleItemsIndex.map((it) => [it.id, it]));
+    const selectedItems = [...state.selectedIds]
+      .map((id) => visibleMap.get(id))
+      .filter(Boolean);
+    const items = selectedItems.length ? selectedItems : getDefaultZipItems();
+    const zipName = selectedItems.length
+      ? `lora_factory_selection_${items.length}.zip`
+      : `lora_factory_galerie_${items.length}.zip`;
+    downloadItemsAsZip(items, zipName, $("download-zip-btn"));
+  });
+
+  // Lightbox
+  $("lightbox-prev").addEventListener("click", () => stepLightbox(-1));
+  $("lightbox-next").addEventListener("click", () => stepLightbox(1));
   $("lightbox-close").addEventListener("click", closeLightbox);
+  $("lightbox-hide-btn").addEventListener("click", () => {
+    const item = state.visibleItemsIndex[state.lightboxIdx];
+    if (item && item.canHide) toggleVisibility(item.id, !item.hidden);
+  });
   $("lightbox").addEventListener("click", (ev) => {
     if (ev.target === $("lightbox")) closeLightbox();
   });
   document.addEventListener("keydown", (ev) => {
+    if ($("lightbox").classList.contains("hidden")) return;
     if (ev.key === "Escape") closeLightbox();
+    else if (ev.key === "ArrowLeft") stepLightbox(-1);
+    else if (ev.key === "ArrowRight") stepLightbox(1);
   });
 
-  // Auto-connect when URL + token are already saved
   if (savedUrl && savedToken) {
     connectAndLoad(savedUrl, savedToken);
   }
