@@ -198,9 +198,11 @@ def render_comparison_gallery(
 
 
 def _controlnet_label(scale: float) -> str:
-    if scale <= 0.50:
+    if scale <= 0.32:
+        return f"Tres libre (CN {scale:.2f})"
+    if scale <= 0.44:
         return f"Style libre (CN {scale:.2f})"
-    if scale <= 0.72:
+    if scale <= 0.56:
         return f"Equilibre (CN {scale:.2f})"
     return f"Contours fideles (CN {scale:.2f})"
 

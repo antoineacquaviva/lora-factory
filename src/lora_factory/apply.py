@@ -42,6 +42,7 @@ ANTI_PHOTO_NEGATIVE_PROMPT = (
     "photograph, photorealistic, photo, DSLR, camera, bokeh, depth of field, "
     "hyperrealistic, 3d render, blurry, low quality, watermark, signature, text, deformed"
 )
+DEFAULT_CONTROLNET_PROMPT_SUFFIX = "painted folk artwork, bold stylized illustration"
 VALID_APPLY_MODES = ("controlnet_canny", "img2img")
 
 DescriberFn = Callable[[Image.Image, CropRecord, FilterSpec], list[str]]
@@ -231,6 +232,7 @@ def describe_pil_image_prompt(
     describer: DescriberFn,
     *,
     mode: str = "controlnet_canny",
+    style_prompt_suffix: str | None = None,
 ) -> str:
     """Describe an in-memory PIL image via Vertex AI captioner and format the stylization prompt."""
     w, h = image.size
@@ -249,7 +251,13 @@ def describe_pil_image_prompt(
     clean_no_scale = [t for t in clean if t not in ALL_SCALE_TAGS]
     prompt_text = ", ".join([spec.trigger_word, *clean_no_scale, "full shot"])
     if mode == "controlnet_canny":
-        prompt_text = f"{prompt_text}, painted folk artwork, bold stylized illustration"
+        suffix = (
+            DEFAULT_CONTROLNET_PROMPT_SUFFIX
+            if style_prompt_suffix is None
+            else style_prompt_suffix.strip()
+        )
+        if suffix:
+            prompt_text = f"{prompt_text}, {suffix}"
     return prompt_text
 
 

@@ -32,6 +32,7 @@ from lora_factory.apply import (
     ANTI_PHOTO_NEGATIVE_PROMPT,
     CONTROLNET_CANNY_SDXL_MODEL,
     DEFAULT_APPLY_DURATION_SECONDS,
+    DEFAULT_CONTROLNET_PROMPT_SUFFIX,
     DEFAULT_CONTROLNET_SCALES,
     DEFAULT_IMG2IMG_STRENGTHS,
     VALID_APPLY_MODES,
@@ -77,18 +78,46 @@ REGION_UI_METADATA: dict[str, dict[str, str]] = {
     },
 }
 
-# Curated display metadata & recommended defaults for trained LoRA filters ("niveaux 1 et 2")
+# Isolated studio universes (tabs + watertight galleries)
+STUDIO_UNIVERSES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "amazonia",
+        "title": "Amazonia Tribal",
+        "subtitle": "Art tribal amazonien & art naïf brésilien",
+        "accent": "sky",
+        "default_mode": "controlnet_canny",
+        "controlnet_prompt_suffix": DEFAULT_CONTROLNET_PROMPT_SUFFIX,
+        "specs": ("amazonia_tribal", "amazonia_tribal_graphic"),
+    },
+    {
+        "id": "dessins_animes",
+        "title": "Dessins animés",
+        "subtitle": "Style dessin animé & illustration — univers dédié au second filtre LoRA",
+        "accent": "amber",
+        "default_mode": "controlnet_canny",
+        "controlnet_prompt_suffix": "2d animated illustration, stylized cartoon artwork",
+        "specs": ("dessins_animes",),
+    },
+)
+
+DEFAULT_CARTOON_STRENGTHS_CN = [0.30, 0.40, 0.50, 0.62]
+DEFAULT_STUDIO_STRENGTHS_IMG2IMG = [0.40, 0.52, 0.65, 0.78]
+
+# Curated display metadata & recommended defaults (4 proposals per level)
 FILTER_UI_PRESETS: dict[str, dict[str, Any]] = {
     "amazonia_tribal": {
+        "universe": "amazonia",
         "level": 1,
         "level_label": "Niveau 1",
         "short_level": "N1",
         "title": "Amazonia Tribal (Mixte)",
-        "subtitle": "Art tribal amazonien & art naif bresilien (peintures, textiles, motifs)",
+        "subtitle": "Art tribal amazonien & art naïf brésilien (peintures, textiles, motifs)",
+        "default_mode": "controlnet_canny",
+        "controlnet_prompt_suffix": DEFAULT_CONTROLNET_PROMPT_SUFFIX,
         "defaults": {
             "controlnet_canny": {
                 "lora_scale": 1.35,
-                "strengths": [0.30, 0.40, 0.50],
+                "strengths": [0.25, 0.35, 0.45, 0.55],
                 "guidance_scale": 7.0,
                 "control_guidance_end": 0.85,
                 "num_inference_steps": 30,
@@ -97,22 +126,25 @@ FILTER_UI_PRESETS: dict[str, dict[str, Any]] = {
             },
             "img2img": {
                 "lora_scale": 0.85,
-                "strengths": [0.45, 0.60, 0.75],
+                "strengths": list(DEFAULT_STUDIO_STRENGTHS_IMG2IMG),
                 "guidance_scale": 6.5,
                 "num_inference_steps": 30,
             },
         },
     },
     "amazonia_tribal_graphic": {
+        "universe": "amazonia",
         "level": 2,
         "level_label": "Niveau 2",
         "short_level": "N2",
         "title": "Amazonia Tribal Graphic 2D",
-        "subtitle": "2D graphique pur (Chico da Silva, aplats colores, motifs & pointilles)",
+        "subtitle": "2D graphique pur (Chico da Silva, aplats colorés, motifs & pointillés)",
+        "default_mode": "controlnet_canny",
+        "controlnet_prompt_suffix": DEFAULT_CONTROLNET_PROMPT_SUFFIX,
         "defaults": {
             "controlnet_canny": {
                 "lora_scale": 1.15,
-                "strengths": [0.35, 0.45, 0.60],
+                "strengths": [0.30, 0.40, 0.50, 0.62],
                 "guidance_scale": 7.0,
                 "control_guidance_end": 0.85,
                 "num_inference_steps": 30,
@@ -121,7 +153,34 @@ FILTER_UI_PRESETS: dict[str, dict[str, Any]] = {
             },
             "img2img": {
                 "lora_scale": 0.85,
-                "strengths": [0.45, 0.60, 0.75],
+                "strengths": list(DEFAULT_STUDIO_STRENGTHS_IMG2IMG),
+                "guidance_scale": 6.5,
+                "num_inference_steps": 30,
+            },
+        },
+    },
+    "dessins_animes": {
+        "universe": "dessins_animes",
+        "level": 1,
+        "level_label": "Niveau 1",
+        "short_level": "DA1",
+        "title": "Dessins animés",
+        "subtitle": "Style dessin animé 2D (4 propositions : très libre → fidèle)",
+        "default_mode": "controlnet_canny",
+        "controlnet_prompt_suffix": "2d animated illustration, stylized cartoon artwork",
+        "defaults": {
+            "controlnet_canny": {
+                "lora_scale": 1.15,
+                "strengths": list(DEFAULT_CARTOON_STRENGTHS_CN),
+                "guidance_scale": 7.0,
+                "control_guidance_end": 0.85,
+                "num_inference_steps": 30,
+                "canny_low_threshold": 80,
+                "canny_high_threshold": 180,
+            },
+            "img2img": {
+                "lora_scale": 0.85,
+                "strengths": list(DEFAULT_STUDIO_STRENGTHS_IMG2IMG),
                 "guidance_scale": 6.5,
                 "num_inference_steps": 30,
             },
@@ -130,20 +189,67 @@ FILTER_UI_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+def _resolve_universe_id(spec_name: str) -> str:
+    preset = FILTER_UI_PRESETS.get(spec_name)
+    if preset and preset.get("universe"):
+        return str(preset["universe"])
+    lower = spec_name.lower()
+    for uni in STUDIO_UNIVERSES:
+        uid = str(uni["id"])
+        if spec_name in uni.get("specs", ()) or lower == uid or lower.startswith(f"{uid}_"):
+            return uid
+    return str(STUDIO_UNIVERSES[0]["id"])
+
+
+def _get_universe_def(universe_id: str) -> dict[str, Any]:
+    for uni in STUDIO_UNIVERSES:
+        if uni["id"] == universe_id:
+            return uni
+    return {
+        "id": universe_id,
+        "title": universe_id.replace("_", " ").title(),
+        "subtitle": f"Univers {universe_id}",
+        "accent": "sky",
+        "default_mode": "controlnet_canny",
+        "controlnet_prompt_suffix": "bold 2d stylized illustration",
+        "specs": (),
+    }
+
+
+def _original_visibility_id(universe_id: str, orig_key: str) -> str:
+    return f"original:{universe_id}:{orig_key}"
+
+
+def _is_original_hidden(universe_id: str, orig_key: str, hidden_ids: set[str]) -> bool:
+    if _original_visibility_id(universe_id, orig_key) in hidden_ids:
+        return True
+    # Preserve pre-multi-universe hidden originals for the initial Amazonia gallery only
+    return universe_id == "amazonia" and f"original:{orig_key}" in hidden_ids
+
+
 def _default_filter_ui_meta(spec: FilterSpec) -> dict[str, Any]:
     preset = FILTER_UI_PRESETS.get(spec.name)
     if preset is not None:
         return preset
+    universe_id = _resolve_universe_id(spec.name)
+    uni_def = _get_universe_def(universe_id)
+    cn_strengths = list(DEFAULT_CARTOON_STRENGTHS_CN) or list(DEFAULT_CONTROLNET_SCALES)
+    img_strengths = list(DEFAULT_STUDIO_STRENGTHS_IMG2IMG) or list(DEFAULT_IMG2IMG_STRENGTHS)
     return {
-        "level": 99,
-        "level_label": "Filtre",
-        "short_level": spec.name[:8],
+        "universe": universe_id,
+        "level": 1 if universe_id != "amazonia" else 99,
+        "level_label": "Niveau 1" if universe_id != "amazonia" else "Filtre",
+        "short_level": "N1" if universe_id != "amazonia" else spec.name[:8],
         "title": spec.name.replace("_", " ").title(),
         "subtitle": spec.description or f"Filtre LoRA ({spec.trigger_word})",
+        "default_mode": str(uni_def.get("default_mode") or "controlnet_canny"),
+        "controlnet_prompt_suffix": str(
+            uni_def.get("controlnet_prompt_suffix") or "bold 2d stylized illustration"
+        ),
         "defaults": {
             "controlnet_canny": {
-                "lora_scale": 1.1,
-                "strengths": list(DEFAULT_CONTROLNET_SCALES),
+                "lora_scale": 1.15,
+                "strengths": cn_strengths,
                 "guidance_scale": 7.0,
                 "control_guidance_end": 0.85,
                 "num_inference_steps": 30,
@@ -152,7 +258,7 @@ def _default_filter_ui_meta(spec: FilterSpec) -> dict[str, Any]:
             },
             "img2img": {
                 "lora_scale": 0.85,
-                "strengths": list(DEFAULT_IMG2IMG_STRENGTHS),
+                "strengths": img_strengths,
                 "guidance_scale": 6.5,
                 "num_inference_steps": 30,
             },
@@ -666,6 +772,8 @@ class LoraStudioApp:
             if not sp_name or sp_name not in self._specs_cache:
                 continue
             ui_meta = _default_filter_ui_meta(self._specs_cache[sp_name])
+            uni_id = str(ui_meta["universe"])
+            uni_def = _get_universe_def(uni_id)
             reg = _extract_region_from_batch_job(job, default_reg)
             events = [
                 {
@@ -679,6 +787,8 @@ class LoraStudioApp:
                 {
                     "job_id": jid,
                     "spec_name": sp_name,
+                    "universe": uni_id,
+                    "universe_title": uni_def["title"],
                     "filter_title": f"{ui_meta['level_label']} — {ui_meta['title']}",
                     "state": st,
                     "region": reg,
@@ -706,6 +816,8 @@ class LoraStudioApp:
                 {
                     "job_id": item["job_id"],
                     "spec_name": item["spec_name"],
+                    "universe": item["universe"],
+                    "universe_title": item["universe_title"],
                     "filter_title": item["filter_title"],
                     "state": item["state"],
                     "region": item["region"],
@@ -857,6 +969,14 @@ class LoraStudioApp:
     # Route Handlers
     # ------------------------------------------------------------------
 
+    def _declared_universe_ids(self) -> list[str]:
+        ordered = [str(u["id"]) for u in STUDIO_UNIVERSES]
+        for spec_name in self._specs_cache:
+            uid = _resolve_universe_id(spec_name)
+            if uid not in ordered:
+                ordered.append(uid)
+        return ordered
+
     def _handle_filters(
         self, environ: dict[str, Any], start_response: StartResponse
     ) -> Iterable[bytes]:
@@ -866,9 +986,17 @@ class LoraStudioApp:
             if not checkpoints:
                 continue
             ui_meta = _default_filter_ui_meta(spec)
+            uni_id = str(ui_meta["universe"])
+            uni_def = _get_universe_def(uni_id)
+            default_mode = str(ui_meta.get("default_mode") or "controlnet_canny")
+            default_strengths = list(
+                (ui_meta.get("defaults") or {}).get(default_mode, {}).get("strengths") or []
+            )
             filters_out.append(
                 {
                     "name": spec.name,
+                    "universe": uni_id,
+                    "universe_title": uni_def["title"],
                     "level": ui_meta["level"],
                     "level_label": ui_meta["level_label"],
                     "short_level": ui_meta["short_level"],
@@ -877,6 +1005,8 @@ class LoraStudioApp:
                     "description": spec.description,
                     "trigger_word": spec.trigger_word,
                     "mode": spec.mode.value,
+                    "default_mode": default_mode,
+                    "proposals_count": len(default_strengths),
                     "gcp_region": spec.training.gcp_region,
                     "default_lora_uri": checkpoints[0]["gcs_uri"],
                     "checkpoints": checkpoints,
@@ -885,7 +1015,23 @@ class LoraStudioApp:
                 }
             )
 
-        filters_out.sort(key=lambda f: (int(f["level"]), str(f["name"])))
+        filters_out.sort(key=lambda f: (str(f["universe"]), int(f["level"]), str(f["name"])))
+        universes_out: list[dict[str, Any]] = []
+        for uid in self._declared_universe_ids():
+            uni_def = _get_universe_def(uid)
+            uni_filters = [f for f in filters_out if f["universe"] == uid]
+            uni_filters.sort(key=lambda f: (int(f["level"]), str(f["name"])))
+            universes_out.append(
+                {
+                    "id": uid,
+                    "title": uni_def["title"],
+                    "subtitle": uni_def["subtitle"],
+                    "accent": uni_def.get("accent", "sky"),
+                    "ready": len(uni_filters) > 0,
+                    "filters": uni_filters,
+                }
+            )
+
         default_reg = self._default_region()
         available_regions = [
             {
@@ -906,14 +1052,63 @@ class LoraStudioApp:
                 "max_concurrent_gpus": MAX_CONCURRENT_GPUS,
                 "max_images_per_job": MAX_IMAGES_PER_JOB,
                 "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
+                "universes": universes_out,
                 "filters": filters_out,
             },
         )
 
+    @staticmethod
+    def _compute_gallery_stats(originals_list: list[dict[str, Any]]) -> dict[str, int]:
+        originals_count = len(originals_list)
+        hidden_originals = sum(1 for g in originals_list if g["hidden"])
+        visible_originals = originals_count - hidden_originals
+        total_variants = sum(len(g.get("variants") or []) for g in originals_list)
+        hidden_variants = sum(
+            1 for g in originals_list for v in (g.get("variants") or []) if v["hidden"]
+        )
+        visible_variants = sum(
+            1
+            for g in originals_list
+            if not g["hidden"]
+            for v in (g.get("variants") or [])
+            if not v["hidden"]
+        )
+        retained_count = sum(
+            1
+            for g in originals_list
+            if not g["hidden"] and sum(1 for v in (g.get("variants") or []) if not v["hidden"]) == 1
+        )
+        return {
+            "originals_count": originals_count,
+            "visible_originals_count": visible_originals,
+            "variants_count": total_variants,
+            "visible_variants_count": visible_variants,
+            "retained_count": retained_count,
+            "hidden_originals_count": hidden_originals,
+            "hidden_variants_count": hidden_variants,
+            "hidden_total_count": hidden_originals + hidden_variants,
+        }
+
     def _handle_gallery(
         self, environ: dict[str, Any], start_response: StartResponse
     ) -> Iterable[bytes]:
-        """Aggregate all originals and filtered variants across every apply job on GCS."""
+        """Aggregate originals and filtered variants partitioned strictly by universe."""
+        qs = urllib.parse.parse_qs(str(environ.get("QUERY_STRING", "")))
+        requested_universe = (qs.get("universe") or [""])[0].strip() or None
+        declared_uids = self._declared_universe_ids()
+        if requested_universe and requested_universe not in declared_uids:
+            return self._json_response(
+                environ,
+                start_response,
+                "400 Bad Request",
+                {"error": f"Univers inconnu : '{requested_universe}'"},
+            )
+
+        target_uids = [requested_universe] if requested_universe else declared_uids
+        specs_list = [
+            sp for sp in self._specs_cache.values() if _resolve_universe_id(sp.name) in target_uids
+        ]
+
         summary_entries: list[tuple[FilterSpec, str, str]] = []
 
         def _list_spec_summaries(spec: FilterSpec) -> list[tuple[FilterSpec, str, str]]:
@@ -929,7 +1124,6 @@ class LoraStudioApp:
                     found.append((spec, m.group(1), name))
             return found
 
-        specs_list = list(self._specs_cache.values())
         with ThreadPoolExecutor(max_workers=max(1, min(6, len(specs_list) + 2))) as pool:
             hidden_future = pool.submit(self._load_hidden_ids)
             jobs_future = pool.submit(self._list_batch_jobs_all_regions, page_size=20)
@@ -957,13 +1151,15 @@ class LoraStudioApp:
         # Sort newest job_id first so canonical original metadata comes from latest run
         summaries.sort(key=lambda item: item[1], reverse=True)
 
-        originals_map: dict[str, dict[str, Any]] = {}
-        total_variants = 0
-        hidden_variants = 0
+        originals_by_uni: dict[str, dict[str, dict[str, Any]]] = {uid: {} for uid in target_uids}
 
         for spec, job_id, doc in summaries:
             train_cfg = spec.training
             ui_meta = _default_filter_ui_meta(spec)
+            uni_id = str(ui_meta["universe"])
+            if uni_id not in originals_by_uni:
+                originals_by_uni[uni_id] = {}
+            uni_map = originals_by_uni[uni_id]
             meta = doc.get("meta") if isinstance(doc.get("meta"), dict) else {}
             mode = str(meta.get("mode") or "img2img")
             created_at = _parse_job_timestamp_iso(job_id)
@@ -973,7 +1169,7 @@ class LoraStudioApp:
                 if not source_filename:
                     continue
                 orig_key = source_filename.lower()
-                orig_id = f"original:{orig_key}"
+                orig_id = _original_visibility_id(uni_id, orig_key)
 
                 orig_rel = _extract_rel_from_mount(
                     str(rec.get("original_copy_path", "")),
@@ -988,15 +1184,16 @@ class LoraStudioApp:
                     else None
                 )
 
-                if orig_key not in originals_map:
-                    originals_map[orig_key] = {
+                if orig_key not in uni_map:
+                    uni_map[orig_key] = {
                         "id": orig_id,
+                        "universe": uni_id,
                         "key": orig_key,
                         "filename": source_filename,
                         "width": rec.get("width"),
                         "height": rec.get("height"),
                         "latest_at": created_at,
-                        "hidden": orig_id in hidden_ids,
+                        "hidden": _is_original_hidden(uni_id, orig_key, hidden_ids),
                         "thumb_url": self._build_signed_media_url(
                             environ, spec.name, job_id, orig_rel, thumb=480
                         ),
@@ -1013,6 +1210,7 @@ class LoraStudioApp:
                         ),
                         "source_ref": {
                             "spec_name": spec.name,
+                            "universe": uni_id,
                             "job_id": job_id,
                             "rel_file": orig_rel,
                             "filename": source_filename,
@@ -1021,7 +1219,7 @@ class LoraStudioApp:
                         "variants": [],
                     }
 
-                group = originals_map[orig_key]
+                group = uni_map[orig_key]
                 if created_at and created_at > str(group["latest_at"]):
                     group["latest_at"] = created_at
                 if canny_rel and group["canny"] is None:
@@ -1057,9 +1255,6 @@ class LoraStudioApp:
                     )
                     var_id = f"{spec.name}/{job_id}/{out_rel}"
                     is_hidden = var_id in hidden_ids
-                    total_variants += 1
-                    if is_hidden:
-                        hidden_variants += 1
                     dl_filename = _build_variant_download_name(
                         source_filename,
                         str(ui_meta["short_level"]),
@@ -1069,6 +1264,7 @@ class LoraStudioApp:
                     group["variants"].append(
                         {
                             "id": var_id,
+                            "universe": uni_id,
                             "spec_name": spec.name,
                             "level": ui_meta["level"],
                             "level_label": ui_meta["level_label"],
@@ -1104,38 +1300,46 @@ class LoraStudioApp:
                         }
                     )
 
-        originals_list = list(originals_map.values())
-        originals_list.sort(key=lambda g: (str(g["latest_at"]), str(g["filename"])), reverse=True)
-        for group in originals_list:
-            group["variants"].sort(
-                key=lambda v: (
-                    int(v["level"]),
-                    str(v["mode"]),
-                    float(v["strength"] or 0.0),
-                    str(v["job_id"]),
-                )
+        universes_payload: dict[str, dict[str, Any]] = {}
+        all_originals: list[dict[str, Any]] = []
+        for uid in target_uids:
+            uni_def = _get_universe_def(uid)
+            uni_originals = list(originals_by_uni.get(uid, {}).values())
+            uni_originals.sort(
+                key=lambda g: (str(g["latest_at"]), str(g["filename"])), reverse=True
             )
+            for group in uni_originals:
+                group["variants"].sort(
+                    key=lambda v: (
+                        int(v["level"]),
+                        str(v["mode"]),
+                        float(v["strength"] or 0.0),
+                        str(v["job_id"]),
+                    )
+                )
+            universes_payload[uid] = {
+                "id": uid,
+                "title": uni_def["title"],
+                "subtitle": uni_def["subtitle"],
+                "accent": uni_def.get("accent", "sky"),
+                "originals": uni_originals,
+                "stats": self._compute_gallery_stats(uni_originals),
+            }
+            all_originals.extend(uni_originals)
 
         # Surface all currently active Cloud Batch apply jobs across regions with diagnosis
         active_jobs = self._extract_active_apply_jobs(raw_batch_jobs)
 
-        hidden_originals = sum(1 for g in originals_list if g["hidden"])
-        return self._json_response(
-            environ,
-            start_response,
-            "200 OK",
-            {
-                "originals": originals_list,
-                "active_jobs": active_jobs,
-                "stats": {
-                    "originals_count": len(originals_list),
-                    "variants_count": total_variants,
-                    "hidden_originals_count": hidden_originals,
-                    "hidden_variants_count": hidden_variants,
-                    "hidden_total_count": hidden_originals + hidden_variants,
-                },
-            },
-        )
+        response_payload: dict[str, Any] = {
+            "originals": all_originals,
+            "universes": universes_payload,
+            "active_jobs": active_jobs,
+            "stats": self._compute_gallery_stats(all_originals),
+        }
+        if requested_universe:
+            response_payload["universe"] = requested_universe
+
+        return self._json_response(environ, start_response, "200 OK", response_payload)
 
     def _handle_gallery_visibility(
         self, environ: dict[str, Any], start_response: StartResponse
@@ -1167,6 +1371,11 @@ class LoraStudioApp:
             current.update(raw_ids)
         else:
             current.difference_update(raw_ids)
+            # Also clear legacy pre-universe IDs when restoring an Amazonia original
+            for item_id in raw_ids:
+                if item_id.startswith("original:amazonia:"):
+                    legacy_id = f"original:{item_id.removeprefix('original:amazonia:')}"
+                    current.discard(legacy_id)
         saved = self._save_hidden_ids(current)
         return self._json_response(
             environ,
@@ -1519,6 +1728,15 @@ class LoraStudioApp:
         lora_mount_path = gcs_uri_to_mount_path(resolved_lora_uri, train_cfg.gcs_bucket)
 
         mount_base = f"{GCS_MOUNT_ROOT}/{gcs_rel_base}"
+        ui_meta = _default_filter_ui_meta(spec)
+        uni_id = str(ui_meta["universe"])
+        uni_def = _get_universe_def(uni_id)
+        cn_prompt_suffix = str(
+            ui_meta.get("controlnet_prompt_suffix")
+            or uni_def.get("controlnet_prompt_suffix")
+            or DEFAULT_CONTROLNET_PROMPT_SUFFIX
+        ).strip()
+
         prompt_warnings: list[str] = []
         active_describer: DescriberFn | None = None
         if not prompt_override and auto_prompt:
@@ -1531,8 +1749,12 @@ class LoraStudioApp:
                 clean_p = prompt_override
                 if spec.trigger_word.lower() not in clean_p.lower():
                     clean_p = f"{spec.trigger_word}, {clean_p}"
-                if mode == "controlnet_canny" and "stylized illustration" not in clean_p.lower():
-                    clean_p = f"{clean_p}, painted folk artwork, bold stylized illustration"
+                if (
+                    mode == "controlnet_canny"
+                    and cn_prompt_suffix
+                    and cn_prompt_suffix.lower() not in clean_p.lower()
+                ):
+                    clean_p = f"{clean_p}, {cn_prompt_suffix}"
                 prompt_text = clean_p
             elif active_describer is not None:
                 try:
@@ -1548,17 +1770,18 @@ class LoraStudioApp:
                             spec,
                             active_describer,
                             mode=mode,
+                            style_prompt_suffix=cn_prompt_suffix,
                         )
                 except Exception as exc:  # noqa: BLE001
                     prompt_warnings.append(f"{filename}: fallback prompt ({exc})")
                     fallback = f"{spec.trigger_word}, full shot"
-                    if mode == "controlnet_canny":
-                        fallback = f"{fallback}, painted folk artwork, bold stylized illustration"
+                    if mode == "controlnet_canny" and cn_prompt_suffix:
+                        fallback = f"{fallback}, {cn_prompt_suffix}"
                     prompt_text = fallback
             else:
                 prompt_text = f"{spec.trigger_word}, full shot"
-                if mode == "controlnet_canny":
-                    prompt_text = f"{prompt_text}, painted folk artwork, bold stylized illustration"
+                if mode == "controlnet_canny" and cn_prompt_suffix:
+                    prompt_text = f"{prompt_text}, {cn_prompt_suffix}"
 
             return {
                 "filename": filename,
@@ -1623,6 +1846,7 @@ class LoraStudioApp:
             max_run_duration_seconds=duration,
             labels={
                 "app": "lora-factory",
+                "universe": uni_id,
                 "filter": spec.name,
                 "mode": mode,
                 "region": requested_region,
@@ -1655,7 +1879,6 @@ class LoraStudioApp:
                 f"(quota projet : {MAX_CONCURRENT_GPUS} GPU L4 simultané). "
                 "Ce lot démarrera automatiquement dès que le GPU se libère."
             )
-        ui_meta = _default_filter_ui_meta(spec)
         console_url = (
             f"https://console.cloud.google.com/storage/browser/{train_cfg.gcs_bucket}/"
             f"{gcs_rel_base}/outputs"
@@ -1667,6 +1890,8 @@ class LoraStudioApp:
             {
                 "job_id": job_id,
                 "spec_name": spec.name,
+                "universe": uni_id,
+                "universe_title": uni_def["title"],
                 "filter_title": f"{ui_meta['level_label']} — {ui_meta['title']}",
                 "region": requested_region,
                 "mode": mode,
@@ -1702,10 +1927,14 @@ class LoraStudioApp:
             status = job.get("status") or {}
             labels = job.get("labels") or {}
             ui_meta = _default_filter_ui_meta(self._specs_cache[spec_name])
+            uni_id = str(ui_meta["universe"])
+            uni_def = _get_universe_def(uni_id)
             items.append(
                 {
                     "job_id": job_id,
                     "spec_name": spec_name,
+                    "universe": uni_id,
+                    "universe_title": uni_def["title"],
                     "filter_title": f"{ui_meta['level_label']} — {ui_meta['title']}",
                     "region": _extract_region_from_batch_job(job, default_reg),
                     "mode": labels.get("mode", ""),
@@ -1865,6 +2094,8 @@ class LoraStudioApp:
                 )
 
         ui_meta = _default_filter_ui_meta(spec)
+        uni_id = str(ui_meta["universe"])
+        uni_def = _get_universe_def(uni_id)
         return self._json_response(
             environ,
             start_response,
@@ -1872,6 +2103,8 @@ class LoraStudioApp:
             {
                 "job_id": job_id,
                 "spec_name": spec.name,
+                "universe": uni_id,
+                "universe_title": uni_def["title"],
                 "filter_title": f"{ui_meta['level_label']} — {ui_meta['title']}",
                 "region": resolved_region,
                 "state": state,
@@ -2086,6 +2319,9 @@ class LoraStudioApp:
         )
         duration = min(DEFAULT_APPLY_DURATION_SECONDS, train_cfg.max_run_duration_seconds)
         mode = str(new_cfg.get("mode") or "controlnet_canny")
+        ui_meta = _default_filter_ui_meta(spec)
+        uni_id = str(ui_meta["universe"])
+        uni_def = _get_universe_def(uni_id)
         batch_spec = build_apply_batch_job_spec(
             spec,
             image_uri=image_uri,
@@ -2094,6 +2330,7 @@ class LoraStudioApp:
             max_run_duration_seconds=duration,
             labels={
                 "app": "lora-factory",
+                "universe": uni_id,
                 "filter": spec.name,
                 "mode": mode,
                 "region": target_region,
@@ -2109,7 +2346,6 @@ class LoraStudioApp:
 
         submitted_job = self.gcp.batch_submit_job(target_region, new_job_id, batch_spec)
         state = str((submitted_job.get("status") or {}).get("state") or "QUEUED")
-        ui_meta = _default_filter_ui_meta(spec)
         console_url = (
             f"https://console.cloud.google.com/storage/browser/{train_cfg.gcs_bucket}/"
             f"{new_rel_base}/outputs"
@@ -2123,6 +2359,8 @@ class LoraStudioApp:
                 "previous_job_id": job_id,
                 "cancelled_previous": cancelled_previous,
                 "spec_name": spec.name,
+                "universe": uni_id,
+                "universe_title": uni_def["title"],
                 "filter_title": f"{ui_meta['level_label']} — {ui_meta['title']}",
                 "region": target_region,
                 "mode": mode,
@@ -2227,7 +2465,7 @@ class LoraStudioApp:
                     environ,
                     start_response,
                     "200 OK",
-                    {"status": "ok", "service": "lora-factory-web-api", "version": "2.2.0"},
+                    {"status": "ok", "service": "lora-factory-web-api", "version": "2.3.0"},
                 )
 
             if method == "GET" and path == "/api/media":

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
+import yaml
 from PIL import Image, ImageDraw
 
 from lora_factory.schemas import CropRecord, FilterSpec
@@ -237,8 +239,21 @@ def test_auth_cors_and_filters_discovery() -> None:
     assert names == ["amazonia_tribal", "amazonia_tribal_graphic"]
     assert data["filters"][0]["level_label"] == "Niveau 1"
     assert data["filters"][1]["level_label"] == "Niveau 2"
+    assert data["filters"][0]["proposals_count"] == 4
+    assert data["filters"][1]["proposals_count"] == 4
+    assert len(data["filters"][0]["defaults"]["controlnet_canny"]["strengths"]) == 4
+    assert len(data["filters"][1]["defaults"]["controlnet_canny"]["strengths"]) == 4
     assert data["filters"][0]["checkpoints"][0]["is_final"] is True
     assert len(data["filters"][0]["checkpoints"]) == 2
+
+    # Declared universes expose Amazonia Tribal (ready) + Dessins animés (coming soon)
+    uni_by_id = {u["id"]: u for u in data["universes"]}
+    assert list(uni_by_id) == ["amazonia", "dessins_animes"]
+    assert uni_by_id["amazonia"]["ready"] is True
+    assert len(uni_by_id["amazonia"]["filters"]) == 2
+    assert uni_by_id["dessins_animes"]["title"] == "Dessins animés"
+    assert uni_by_id["dessins_animes"]["ready"] is False
+    assert uni_by_id["dessins_animes"]["filters"] == []
 
 
 def test_end_to_end_upload_submit_poll_and_signed_media() -> None:
@@ -669,3 +684,215 @@ def test_quota_diagnosis_cancel_and_fallback_region_retry() -> None:
     assert cancelled["cancelled"] is True
     assert cancelled["region"] == "europe-west1"
     assert gcp.jobs[job3]["status"]["state"] == "DELETION_IN_PROGRESS"
+
+
+def test_multi_universe_watertight_galleries_and_cartoon_prompt_suffix(tmp_path: Path) -> None:
+    # Copy real specs and add a temporary "dessins_animes" spec to verify full isolation
+    specs_dir = tmp_path / "specs"
+    specs_dir.mkdir()
+    repo_specs = Path(__file__).resolve().parent.parent / "specs"
+    for name in ("amazonia_tribal.yaml", "amazonia_tribal_graphic.yaml"):
+        shutil.copy2(repo_specs / name, specs_dir / name)
+
+    cartoon_spec = FilterSpec.model_validate(
+        {
+            "name": "dessins_animes",
+            "mode": "style_filter",
+            "trigger_word": "cartoon_da_v1",
+            "description": "Filtre style dessin anime 2D",
+            "raw_images_dir": "gs://amazonia-sim-runs/lora-factory/Dessins_Animes",
+            "captioning": {"forbidden_terms": ["cartoon", "anime", "drawing"]},
+            "training": {
+                "targets": ["sdxl"],
+                "gcp_region": "europe-west4",
+                "gcs_bucket": "amazonia-sim-runs",
+                "gcs_prefix": "lora-factory",
+            },
+        }
+    )
+    (specs_dir / "dessins_animes.yaml").write_text(
+        yaml.safe_dump(cartoon_spec.model_dump(mode="json"), sort_keys=False),
+        encoding="utf-8",
+    )
+
+    gcp = FakeGcpRestClient()
+    gcp.seed_object(
+        "amazonia-sim-runs",
+        "lora-factory/amazonia_tribal_graphic/lf-train-amazonia-tribal-graphic-20261128-164339/"
+        "output/amazonia_tribal_graphic_sdxl/amazonia_tribal_graphic_sdxl.safetensors",
+        b"lora-amz",
+    )
+    gcp.seed_object(
+        "amazonia-sim-runs",
+        "lora-factory/dessins_animes/lf-train-dessins-animes-20261130-080000/"
+        "output/dessins_animes_sdxl/dessins_animes_sdxl.safetensors",
+        b"lora-cartoon",
+    )
+
+    png_bytes = _sample_png_bytes()
+    # Seed the EXACT SAME original filename ("portrait.jpg") in BOTH universes
+    for sp, jid, strengths in (
+        (
+            "amazonia_tribal_graphic",
+            "lf-apply-amazonia-tribal-graphic-20261129-195435",
+            [0.30, 0.40],
+        ),
+        ("dessins_animes", "lf-apply-dessins-animes-20261130-090000", [0.30, 0.40, 0.50, 0.62]),
+    ):
+        rel = f"lora-factory/{sp}/apply/{jid}"
+        gcp.seed_object("amazonia-sim-runs", f"{rel}/outputs/originals/portrait.jpg", png_bytes)
+        variants = []
+        for st in strengths:
+            tag = f"cn{int(round(st * 100)):03d}"
+            gcp.seed_object("amazonia-sim-runs", f"{rel}/outputs/portrait__{tag}.png", png_bytes)
+            variants.append(
+                {
+                    "strength": st,
+                    "label": f"CN {st:.2f}",
+                    "output_path": f"{GCS_MOUNT_ROOT}/{rel}/outputs/portrait__{tag}.png",
+                }
+            )
+        summary = {
+            "meta": {"spec_name": sp, "mode": "controlnet_canny", "lora_scale": 1.15, "seed": 77},
+            "records": [
+                {
+                    "source_filename": "portrait.jpg",
+                    "original_copy_path": f"{GCS_MOUNT_ROOT}/{rel}/outputs/originals/portrait.jpg",
+                    "canny_path": None,
+                    "width": 1024,
+                    "height": 1024,
+                    "prompt": f"{sp}, portrait",
+                    "variants": variants,
+                }
+            ],
+        }
+        gcp.seed_object(
+            "amazonia-sim-runs",
+            f"{rel}/outputs/apply_summary.json",
+            json.dumps(summary).encode(),
+            "application/json",
+        )
+
+    def _fake_describer_factory(_spec: FilterSpec, _proj: str):
+        def _desc(_im: Image.Image, _crop: CropRecord, _sp: FilterSpec) -> list[str]:
+            return ["cartoon drawing", "smiling child", "sunny garden"]
+
+        return _desc
+
+    app = LoraStudioApp(
+        specs_dir=specs_dir,
+        gcp=gcp,
+        access_token="super-secret-test-token",
+        allowed_origins=("https://antoineacquaviva.github.io",),
+        describer_factory=_fake_describer_factory,
+    )
+    auth = {"Authorization": "Bearer super-secret-test-token"}
+
+    # 1) Both universes are now ready in /api/filters
+    code, _, raw = _wsgi_call(app, "GET", "/api/filters", headers=auth)
+    assert code == 200
+    f_data = json.loads(raw)
+    uni_map = {u["id"]: u for u in f_data["universes"]}
+    assert uni_map["amazonia"]["ready"] is True
+    assert uni_map["dessins_animes"]["ready"] is True
+    assert uni_map["dessins_animes"]["filters"][0]["proposals_count"] == 4
+
+    # 2) Galleries are strictly isolated even for the same original filename
+    code, _, raw = _wsgi_call(app, "GET", "/api/gallery", headers=auth)
+    assert code == 200
+    gal = json.loads(raw)
+    amz_gal = gal["universes"]["amazonia"]
+    da_gal = gal["universes"]["dessins_animes"]
+    assert amz_gal["stats"]["originals_count"] == 1
+    assert amz_gal["stats"]["variants_count"] == 2
+    assert da_gal["stats"]["originals_count"] == 1
+    assert da_gal["stats"]["variants_count"] == 4
+    assert amz_gal["originals"][0]["id"] == "original:amazonia:portrait.jpg"
+    assert da_gal["originals"][0]["id"] == "original:dessins_animes:portrait.jpg"
+
+    # Filtered endpoint ?universe= returns strictly that universe, and rejects unknown IDs
+    code, _, raw = _wsgi_call(app, "GET", "/api/gallery?universe=dessins_animes", headers=auth)
+    assert code == 200
+    da_only = json.loads(raw)
+    assert da_only["universe"] == "dessins_animes"
+    assert len(da_only["originals"]) == 1
+    assert da_only["originals"][0]["universe"] == "dessins_animes"
+
+    code, _, _ = _wsgi_call(app, "GET", "/api/gallery?universe=inexistant", headers=auth)
+    assert code == 400
+
+    # 3) Legacy hidden ID ("original:portrait.jpg") hides ONLY Amazonia, never Dessins animés
+    gcp.seed_object(
+        "amazonia-sim-runs",
+        "lora-factory/_studio/hidden.json",
+        json.dumps({"hidden_ids": ["original:portrait.jpg"]}).encode(),
+        "application/json",
+    )
+    code, _, raw = _wsgi_call(app, "GET", "/api/gallery", headers=auth)
+    gal_legacy = json.loads(raw)
+    assert gal_legacy["universes"]["amazonia"]["originals"][0]["hidden"] is True
+    assert gal_legacy["universes"]["dessins_animes"]["originals"][0]["hidden"] is False
+
+    # Restoring via namespaced Amazonia ID clears legacy entry too
+    code, _, _ = _wsgi_call(
+        app,
+        "POST",
+        "/api/gallery/visibility",
+        body=json.dumps({"ids": ["original:amazonia:portrait.jpg"], "hidden": False}).encode(),
+        headers={**auth, "Content-Type": "application/json"},
+    )
+    assert code == 200
+    code, _, raw = _wsgi_call(app, "GET", "/api/gallery?universe=amazonia", headers=auth)
+    assert json.loads(raw)["originals"][0]["hidden"] is False
+
+    # 4) "Keep only 1" batch hide updates retained_count == 1 in Dessins animés only
+    da_variants = da_gal["originals"][0]["variants"]
+    ids_to_hide = [v["id"] for v in da_variants[1:]]
+    code, _, _ = _wsgi_call(
+        app,
+        "POST",
+        "/api/gallery/visibility",
+        body=json.dumps({"ids": ids_to_hide, "hidden": True}).encode(),
+        headers={**auth, "Content-Type": "application/json"},
+    )
+    assert code == 200
+    code, _, raw = _wsgi_call(app, "GET", "/api/gallery?universe=dessins_animes", headers=auth)
+    da_after = json.loads(raw)
+    assert da_after["stats"]["retained_count"] == 1
+    assert da_after["stats"]["visible_variants_count"] == 1
+    assert da_after["stats"]["hidden_variants_count"] == 3
+
+    # 5) Submitting a Dessins animés job uses cartoon prompt suffix (no "painted folk artwork")
+    code, _, raw = _wsgi_call(
+        app,
+        "POST",
+        "/api/jobs",
+        body=json.dumps({"filter": "dessins_animes"}).encode(),
+        headers={**auth, "Content-Type": "application/json"},
+    )
+    assert code == 201
+    c_job = json.loads(raw)["job_id"]
+    _wsgi_call(
+        app,
+        "POST",
+        f"/api/jobs/dessins_animes/{c_job}/inputs?filename=kid.png",
+        body=png_bytes,
+        headers={**auth, "Content-Type": "image/png"},
+    )
+    code, _, raw = _wsgi_call(
+        app,
+        "POST",
+        f"/api/jobs/dessins_animes/{c_job}/submit",
+        body=json.dumps(
+            {"mode": "controlnet_canny", "strengths": [0.30, 0.40, 0.50, 0.62]}
+        ).encode(),
+        headers={**auth, "Content-Type": "application/json"},
+    )
+    assert code == 202, raw.decode()
+    submitted = json.loads(raw)
+    assert submitted["universe"] == "dessins_animes"
+    assert submitted["universe_title"] == "Dessins animés"
+    prompt_out = submitted["items"][0]["prompt"]
+    assert prompt_out.startswith("cartoon_da_v1, smiling child, sunny garden")
+    assert "painted folk artwork" not in prompt_out
+    assert "2d animated illustration" in prompt_out
